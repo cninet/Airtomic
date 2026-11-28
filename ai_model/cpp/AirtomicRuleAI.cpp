@@ -1,6 +1,7 @@
 #include "AirtomicRuleAI.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace airtomic_ai {
 
@@ -9,11 +10,28 @@ namespace {
 enum class BlePresence : uint8_t {
   UNKNOWN = 0,
   NEAR = 1,
-  FAR_OR_LOST = 2,
+  DEPARTED = 2,   // Was seen near earlier, then left/lost
+  NEVER_SEEN = 3, // BLE enabled past timeout, but phone was never seen near
 };
 
 float clampf(float v, float lo, float hi) {
   return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+uint64_t elapsedMs(uint64_t nowMs, uint64_t thenMs) {
+  return (nowMs >= thenMs) ? (nowMs - thenMs) : 0ULL;
+}
+
+uint32_t clampToUint32(uint64_t v) {
+  return (v > std::numeric_limits<uint32_t>::max())
+             ? std::numeric_limits<uint32_t>::max()
+             : static_cast<uint32_t>(v);
+}
+
+float medianOf3(float a, float b, float c) {
+  const float lo = std::min(a, std::min(b, c));
+  const float hi = std::max(a, std::max(b, c));
+  return (a + b + c) - lo - hi;
 }
 
 void computeSoftmaxConfidence(float sAwake, float sSleep, float sAbsent, float temp,
@@ -83,7 +101,6 @@ AirtomicRuleEngine::AirtomicRuleEngine(const RuleAIConfig &config) : cfg_(config
 void AirtomicRuleEngine::reset() {
   initialized_ = false;
   firstSeenMs_ = 0;
-  lastSampleMs_ = 0;
 
   acOn_ = false;
   lightOn_ = false;
@@ -93,14 +110,16 @@ void AirtomicRuleEngine::reset() {
   hasLastVibOne_ = false;
   lastVibOneMs_ = 0;
 
-  hasPrevTemp_ = false;
-  prevTempC_ = NAN;
+  hasTempAnchor_ = false;
+  tempAnchorC_ = NAN;
+  tempAnchorMs_ = 0;
+  lastTempDeltaC_ = 0.0f;
 
   hasLastLightToggle_ = false;
   lastHumanLightToggleMs_ = 0;
   lastLightToggleWasOn_ = false;
-  suppressLightToggleUntilMsValid_ = false;
-  suppressLightToggleUntilMs_ = 0;
+  suppressLightToggleValid_ = false;
+  suppressLightToggleStartMs_ = 0;
 
   hasEverSeenMotion_ = false;
   lastMotionMs_ = 0;
@@ -131,6 +150,8 @@ void AirtomicRuleEngine::reset() {
 
   inAbsentState_ = false;
   absentStartedMs_ = 0;
+  inConfidentAbsent_ = false;
+  confidentAbsentStartedMs_ = 0;
   alertSentForCurrentAbsence_ = false;
 
   verification_ = VerificationStatus::NONE;
@@ -142,9 +163,15 @@ void AirtomicRuleEngine::reset() {
 }
 
 void AirtomicRuleEngine::setConfig(const RuleAIConfig &config) {
+  const uint8_t prevWindow = cfg_.vibWindowSize;
   cfg_ = config;
   if (cfg_.doorBaselineCm > 0.0f) {
     doorBaselineCm_ = cfg_.doorBaselineCm;
+  }
+  if (cfg_.vibWindowSize != prevWindow) {
+    std::fill(vibHistory_, vibHistory_ + kMaxVibHistory, 0);
+    vibWriteIdx_ = 0;
+    vibSampleCount_ = 0;
   }
 }
 
@@ -162,8 +189,17 @@ void AirtomicRuleEngine::notifyAutoOffTriggered(bool targetedAc, bool targetedLi
     ++autoOffRetryCount_;
   }
   if (targetedLight) {
-    suppressLightToggleUntilMsValid_ = true;
-    suppressLightToggleUntilMs_ = timestampMs + cfg_.lightHumanToggleWindowMs;
+    suppressLightToggleValid_ = true;
+    suppressLightToggleStartMs_ = timestampMs;
+  }
+}
+
+void AirtomicRuleEngine::notifyRemoteOffTriggered(bool targetedAc, bool targetedLight,
+                                                  uint64_t timestampMs) {
+  (void)targetedAc;
+  if (targetedLight) {
+    suppressLightToggleValid_ = true;
+    suppressLightToggleStartMs_ = timestampMs;
   }
 }
 
@@ -191,8 +227,12 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
   }
 
   if (lightEvaluated && initialized_ && lightOn_ != prevLightOn) {
+    // Only suppress the expected ON -> OFF edge caused by auto/remote off; a human turning
+    // the light back ON must always register immediately and clear any pending suppression.
     const bool suppressed =
-        suppressLightToggleUntilMsValid_ && (nowMs <= suppressLightToggleUntilMs_);
+        !lightOn_ && suppressLightToggleValid_ && (nowMs >= suppressLightToggleStartMs_) &&
+        (elapsedMs(nowMs, suppressLightToggleStartMs_) <= cfg_.lightHumanToggleWindowMs);
+    suppressLightToggleValid_ = false;
     if (!suppressed) {
       hasLastLightToggle_ = true;
       lastHumanLightToggleMs_ = nowMs;
@@ -202,8 +242,9 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
 
   // 2. AC ON/OFF via debounced SW-420/KY-002 vibration window
   if (input.vib == 0 || input.vib == 1) {
+    const uint8_t maxWindow = kMaxVibHistory;
     const uint8_t window =
-        std::max<uint8_t>(1, std::min<uint8_t>(cfg_.vibWindowSize, kMaxVibHistory));
+        std::max<uint8_t>(1, std::min<uint8_t>(cfg_.vibWindowSize, maxWindow));
     vibHistory_[vibWriteIdx_] = static_cast<uint8_t>(input.vib);
     vibWriteIdx_ = static_cast<uint8_t>((vibWriteIdx_ + 1) % window);
     if (vibSampleCount_ < window) {
@@ -225,7 +266,7 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
       acOn_ = true;
     } else if (acOn_) {
       const bool timedOut =
-          !hasLastVibOne_ || ((nowMs - lastVibOneMs_) >= cfg_.acVibOffGraceMs);
+          !hasLastVibOne_ || (elapsedMs(nowMs, lastVibOneMs_) >= cfg_.acVibOffGraceMs);
       if (timedOut && input.vib == 0) {
         acOn_ = false;
       }
@@ -245,12 +286,8 @@ void AirtomicRuleEngine::updateDoor(const SensorInput &input) {
   if (doorBaselineCm_ <= 0.0f) {
     doorInitSamples_[doorInitCount_++] = input.distCm;
     if (doorInitCount_ >= 3) {
-      const float a = doorInitSamples_[0];
-      const float b = doorInitSamples_[1];
-      const float c = doorInitSamples_[2];
-      const float lo = std::min(a, std::min(b, c));
-      const float hi = std::max(a, std::max(b, c));
-      doorBaselineCm_ = (a + b + c) - lo - hi;
+      doorBaselineCm_ =
+          medianOf3(doorInitSamples_[0], doorInitSamples_[1], doorInitSamples_[2]);
     }
     return;
   }
@@ -269,6 +306,12 @@ void AirtomicRuleEngine::updateDoor(const SensorInput &input) {
       hasDoorEvent_ = true;
       lastDoorEventMs_ = nowMs;
       motionConfirmedAfterDoor_ = false;
+    } else if (elapsedMs(nowMs, doorDeviationStartMs_) < cfg_.doorAjarTimeoutMs) {
+      // Door is still actively open (e.g. person putting on shoes or talking at doorway).
+      // Keep refreshing the doorway timestamp until door closes or becomes propped open (ajar),
+      // so motion at the open doorway does not lock motionConfirmedAfterDoor_ = true before exit.
+      lastDoorEventMs_ = nowMs;
+      motionConfirmedAfterDoor_ = false;
     }
   } else {
     doorCurrentlyDeviated_ = false;
@@ -277,16 +320,15 @@ void AirtomicRuleEngine::updateDoor(const SensorInput &input) {
         doorHigherCount_ = 0;
         doorBaselineCm_ = 0.05f * input.distCm + 0.95f * doorBaselineCm_;
       } else if (cfg_.doorTriggerMode == DoorTriggerMode::SHORTER_ONLY &&
-                 (input.distCm - doorBaselineCm_) > cfg_.doorNoiseMarginCm) {
-        // Recover if initial baseline was calibrated while doorway was temporarily blocked.
+                 (input.distCm - doorBaselineCm_) > cfg_.doorNoiseMarginCm &&
+                 elapsedMs(nowMs, firstSeenMs_) <= cfg_.doorBootRecoveryWindowMs &&
+                 input.distCm <= cfg_.doorMaxAutoBaselineCm) {
+        // Recover only during the post-boot window and within a realistic doorway width,
+        // preventing stray reflections or outward door swings from permanently corrupting baseline.
         doorHigherSamples_[doorHigherCount_++] = input.distCm;
         if (doorHigherCount_ >= 3) {
-          const float a = doorHigherSamples_[0];
-          const float b = doorHigherSamples_[1];
-          const float c = doorHigherSamples_[2];
-          const float lo = std::min(a, std::min(b, c));
-          const float hi = std::max(a, std::max(b, c));
-          doorBaselineCm_ = (a + b + c) - lo - hi;
+          doorBaselineCm_ =
+              medianOf3(doorHigherSamples_[0], doorHigherSamples_[1], doorHigherSamples_[2]);
           doorHigherCount_ = 0;
         }
       } else {
@@ -311,7 +353,7 @@ void AirtomicRuleEngine::updateMotion(const SensorInput &input) {
   if (input.pir == 1) {
     hasEverSeenMotion_ = true;
     lastMotionMs_ = nowMs;
-    if (!hasDoorEvent_ || (nowMs - lastDoorEventMs_) > cfg_.doorExitGraceMs) {
+    if (!hasDoorEvent_ || elapsedMs(nowMs, lastDoorEventMs_) > cfg_.doorExitGraceMs) {
       motionConfirmedAfterDoor_ = true;
     }
   }
@@ -355,15 +397,47 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
       absentStartedMs_ = nowMs;
       alertSentForCurrentAbsence_ = false;
     }
-    out.absentDurationMs = static_cast<uint32_t>(nowMs - absentStartedMs_);
+    out.absentDurationMs = clampToUint32(elapsedMs(nowMs, absentStartedMs_));
+
+    if (out.confidence >= cfg_.minAutoOffConf) {
+      if (!inConfidentAbsent_) {
+        inConfidentAbsent_ = true;
+        confidentAbsentStartedMs_ = nowMs;
+      }
+    } else {
+      inConfidentAbsent_ = false;
+    }
   } else {
     inAbsentState_ = false;
+    inConfidentAbsent_ = false;
     out.absentDurationMs = 0;
     alertSentForCurrentAbsence_ = false;
-    if (verification_ == VerificationStatus::PENDING ||
-        verification_ == VerificationStatus::RETRY_NEEDED) {
+
+    if (out.state == RoomState::AWAKE) {
+      // Confirmed human presence resets any previous verification state (including FAILED_MAX_RETRIES)
+      // so auto-off works normally on the next absence cycle.
       verification_ = VerificationStatus::NONE;
+      verifyTargetAc_ = false;
+      verifyTargetLight_ = false;
+      autoOffRetryCount_ = 0;
+    } else {
+      // SLEEPING: stop active retries, but keep FAILED_MAX_RETRIES unless appliances are now OFF
+      // so a brief ABSENT <-> SLEEPING flicker cannot bypass maxAutoOffRetries.
+      if (verification_ == VerificationStatus::PENDING ||
+          verification_ == VerificationStatus::RETRY_NEEDED ||
+          verification_ == VerificationStatus::VERIFIED_OFF) {
+        verification_ = VerificationStatus::NONE;
+      }
+      if (!acOn_ && !lightOn_) {
+        verification_ = VerificationStatus::NONE;
+        autoOffRetryCount_ = 0;
+      }
     }
+  }
+
+  // If all appliances are turned off externally (e.g. via Dashboard), clear retry lock.
+  if (verification_ == VerificationStatus::FAILED_MAX_RETRIES && !acOn_ && !lightOn_) {
+    verification_ = VerificationStatus::NONE;
     autoOffRetryCount_ = 0;
   }
 
@@ -372,7 +446,7 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
     const bool lightCleared = !verifyTargetLight_ || !lightOn_;
     if (acCleared && lightCleared) {
       verification_ = VerificationStatus::VERIFIED_OFF;
-    } else if ((nowMs - lastAutoOffAttemptMs_) >= cfg_.verifyWaitMs) {
+    } else if (elapsedMs(nowMs, lastAutoOffAttemptMs_) >= cfg_.verifyWaitMs) {
       if (autoOffRetryCount_ < cfg_.maxAutoOffRetries) {
         verification_ = VerificationStatus::RETRY_NEEDED;
       } else {
@@ -385,23 +459,26 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
 
   const bool safeToAct =
       (out.state == RoomState::ABSENT) && out.wastingEnergy &&
-      (out.confidence >= cfg_.minAutoOffConf) && (input.pir >= 0);
+      (out.confidence >= cfg_.minAutoOffConf) && (input.pir >= 0) && inConfidentAbsent_;
 
   if (!safeToAct) {
     return;
   }
 
-  if (!alertSentForCurrentAbsence_ && out.absentDurationMs >= cfg_.alertDelayMs) {
+  const uint64_t confidentAbsentMs = elapsedMs(nowMs, confidentAbsentStartedMs_);
+
+  if (!alertSentForCurrentAbsence_ && confidentAbsentMs >= cfg_.alertDelayMs) {
     out.shouldAlert = true;
     alertSentForCurrentAbsence_ = true;
   }
 
   const bool blockedByStatus = (verification_ == VerificationStatus::PENDING) ||
                                (verification_ == VerificationStatus::FAILED_MAX_RETRIES);
+  const uint32_t effectiveCooldownMs = std::max(cfg_.autoOffCooldownMs, cfg_.verifyWaitMs);
   const bool cooldownOk =
-      !hasAutoOffAttempt_ || ((nowMs - lastAutoOffAttemptMs_) >= cfg_.autoOffCooldownMs);
+      !hasAutoOffAttempt_ || (elapsedMs(nowMs, lastAutoOffAttemptMs_) >= effectiveCooldownMs);
 
-  if (!blockedByStatus && cooldownOk && out.absentDurationMs >= cfg_.absentConfirmMs) {
+  if (!blockedByStatus && cooldownOk && confidentAbsentMs >= cfg_.absentConfirmMs) {
     out.shouldTurnOffAc = acOn_;
     out.shouldTurnOffLight = lightOn_;
   }
@@ -419,7 +496,6 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
   updateBle(input);
 
   initialized_ = true;
-  lastSampleMs_ = nowMs;
 
   RoomDecision out;
   out.acOn = acOn_;
@@ -427,28 +503,33 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
   out.doorBaselineCm = doorBaselineCm_;
   out.smoothedRssi = smoothedRssi_;
 
-  if (doorCurrentlyDeviated_ && (nowMs - doorDeviationStartMs_) >= cfg_.doorAjarTimeoutMs) {
+  if (doorCurrentlyDeviated_ &&
+      elapsedMs(nowMs, doorDeviationStartMs_) >= cfg_.doorAjarTimeoutMs) {
     out.doorOpenTooLong = true;
     out.activeRules |= RULE_DOOR_OPEN_TOO_LONG;
   }
 
-  // Compute BLE presence sub-state
+  // Compute BLE presence sub-state (distinguishing confirmed departure vs never-seen)
   BlePresence blePresence = BlePresence::UNKNOWN;
   if (input.bleScannerEnabled) {
-    if (hasSeenBleNear_ && (nowMs - lastBleSeenNearMs_) <= cfg_.bleLostTimeoutMs &&
+    if (hasSeenBleNear_ && elapsedMs(nowMs, lastBleSeenNearMs_) <= cfg_.bleLostTimeoutMs &&
         smoothedRssi_ > static_cast<float>(cfg_.bleAbsentThresholdDbm)) {
       blePresence = BlePresence::NEAR;
-    } else if ((hasSeenBleNear_ && (nowMs - lastBleSeenNearMs_) > cfg_.bleLostTimeoutMs) ||
-               (!hasSeenBleNear_ && (nowMs - bleEnabledSinceMs_) >= cfg_.bleLostTimeoutMs)) {
-      blePresence = BlePresence::FAR_OR_LOST;
+    } else if (hasSeenBleNear_ && elapsedMs(nowMs, lastBleSeenNearMs_) > cfg_.bleLostTimeoutMs) {
+      blePresence = BlePresence::DEPARTED;
+    } else if (!hasSeenBleNear_ &&
+               elapsedMs(nowMs, bleEnabledSinceMs_) >= cfg_.bleLostTimeoutMs) {
+      blePresence = BlePresence::NEVER_SEEN;
     }
   }
+  const bool bleDeparted = (blePresence == BlePresence::DEPARTED);
+  const bool bleNeverSeen = (blePresence == BlePresence::NEVER_SEEN);
 
   // Compute time since motion
   uint64_t timeSinceMotionMs = 0;
   if (pirReady_) {
     const uint64_t refMs = hasEverSeenMotion_ ? lastMotionMs_ : pirReadyAtMs_;
-    timeSinceMotionMs = (nowMs >= refMs) ? (nowMs - refMs) : 0;
+    timeSinceMotionMs = elapsedMs(nowMs, refMs);
   }
 
   float sAwake = 0.0f;
@@ -473,27 +554,33 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
   }
 
   // Rule 2: Doorway (HC-SR04) + Post-door motion
-  if (hasDoorEvent_ && (nowMs - lastDoorEventMs_) <= cfg_.doorExitGraceMs) {
+  if (hasDoorEvent_ && elapsedMs(nowMs, lastDoorEventMs_) <= cfg_.doorExitGraceMs) {
     out.activeRules |= RULE_DOOR_EVENT_DETECTED;
   }
 
   const bool likelyLeftViaDoor =
-      hasDoorEvent_ && !motionConfirmedAfterDoor_ &&
-      ((nowMs - lastDoorEventMs_) >= cfg_.doorExitGraceMs) && (input.pir == 0);
+      hasDoorEvent_ && !motionConfirmedAfterDoor_ && !out.doorOpenTooLong &&
+      (elapsedMs(nowMs, lastDoorEventMs_) >= cfg_.doorExitGraceMs) && (input.pir == 0);
 
   if (likelyLeftViaDoor) {
     sAbsent += 3.2f;
     out.activeRules |= RULE_DOOR_EXIT_UNCONFIRMED;
   } else if (hasDoorEvent_ && motionConfirmedAfterDoor_) {
     out.activeRules |= RULE_MOTION_AFTER_DOOR;
-    if (pirReady_ && timeSinceMotionMs > cfg_.stillTransitionMs) {
-      sSleep += 2.6f;
-    } else if (pirReady_ && input.pir == 0) {
-      sAwake += 0.8f;
+    // Do not let an old entry event override a confirmed BLE departure or an open-ajar doorway.
+    const bool suppressStaleInsideBonus = bleDeparted || out.doorOpenTooLong;
+    if (!suppressStaleInsideBonus) {
+      if (pirReady_ && timeSinceMotionMs > cfg_.stillTransitionMs) {
+        sSleep += 2.6f;
+      } else if (pirReady_ && input.pir == 0) {
+        sAwake += 0.8f;
+      }
     }
   } else if (!hasDoorEvent_ && pirReady_ && timeSinceMotionMs > cfg_.noDoorLongIdleMs) {
     out.activeRules |= RULE_NO_DOOR_LONG_IDLE;
-    if (blePresence == BlePresence::FAR_OR_LOST) {
+    // Only treat long idle without any door event as ABSENT when phone BLE is confirmed departed;
+    // if the phone was never seen (e.g. BT off since boot while user is asleep), favor SLEEPING.
+    if (bleDeparted) {
       sAbsent += 1.8f;
     } else {
       sSleep += 1.5f;
@@ -508,9 +595,13 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
     } else {
       sSleep += 2.5f;
     }
-  } else if (blePresence == BlePresence::FAR_OR_LOST && pirReady_ && input.pir >= 0) {
+  } else if (bleDeparted && pirReady_ && input.pir >= 0) {
     out.activeRules |= RULE_BLE_FAR_OR_LOST;
-    sAbsent += 2.8f;
+    sAbsent += 3.2f;
+  } else if (bleNeverSeen && likelyLeftViaDoor && pirReady_ && input.pir >= 0) {
+    out.activeRules |= RULE_BLE_FAR_OR_LOST;
+    // Phone was never seen since boot: only corroborate an already-detected doorway exit.
+    sAbsent += 1.0f;
   }
 
   // Rule 4: Light context + Recent manual light toggle
@@ -519,12 +610,17 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
       (input.lightRaw >= 0 && input.lightRaw <= 4095);
 
   if (hasLightSensor && pirReady_ && timeSinceMotionMs > cfg_.stillTransitionMs) {
-    if (!lightOn_ && !likelyLeftViaDoor && blePresence != BlePresence::FAR_OR_LOST) {
+    if (!lightOn_ && !likelyLeftViaDoor && !bleDeparted) {
       sSleep += 1.8f;
       out.activeRules |= RULE_LIGHT_DARK_INSIDE;
+    } else if (!lightOn_ && likelyLeftViaDoor &&
+               elapsedMs(nowMs, lastDoorEventMs_) >= cfg_.darkAbsentAfterDoorMs) {
+      // Turned off light on the way out (e.g. forgot AC ON) and stayed quiet after door exit.
+      sAbsent += 0.8f;
+      out.activeRules |= RULE_DARK_ABSENT_AFTER_DOOR;
     } else if (lightOn_) {
       out.activeRules |= RULE_LIGHT_ON_WHILE_IDLE;
-      if (likelyLeftViaDoor || blePresence == BlePresence::FAR_OR_LOST) {
+      if (likelyLeftViaDoor || bleDeparted) {
         sAbsent += 1.2f;
       } else {
         sSleep += 1.0f; // Sitting still studying/reading with light on
@@ -533,7 +629,7 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
   }
 
   if (hasLastLightToggle_ &&
-      (nowMs - lastHumanLightToggleMs_) <= cfg_.lightHumanToggleWindowMs) {
+      elapsedMs(nowMs, lastHumanLightToggleMs_) <= cfg_.lightHumanToggleWindowMs) {
     out.activeRules |= RULE_LIGHT_HUMAN_TOGGLED;
     if (lastLightToggleWasOn_) {
       sAwake += 2.0f;
@@ -543,13 +639,21 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
     }
   }
 
-  // Rule 5: AC & Temp contextual assist (optional slight tie-break)
+  // Rule 5: AC & multi-minute DHT temperature trend assist
   if (std::isfinite(input.tempC)) {
-    if (hasPrevTemp_ && acOn_ && (prevTempC_ - input.tempC) >= 0.5f) {
+    if (!hasTempAnchor_) {
+      hasTempAnchor_ = true;
+      tempAnchorC_ = input.tempC;
+      tempAnchorMs_ = nowMs;
+      lastTempDeltaC_ = 0.0f;
+    } else if (elapsedMs(nowMs, tempAnchorMs_) >= cfg_.tempTrendWindowMs) {
+      lastTempDeltaC_ = input.tempC - tempAnchorC_;
+      tempAnchorC_ = input.tempC;
+      tempAnchorMs_ = nowMs;
+    }
+    if (acOn_ && lastTempDeltaC_ <= -0.5f) {
       out.activeRules |= RULE_TEMP_AC_COOLING;
     }
-    prevTempC_ = input.tempC;
-    hasPrevTemp_ = true;
   }
 
   if (!acOn_ && !lightOn_ && pirReady_ && timeSinceMotionMs > cfg_.stillTransitionMs) {

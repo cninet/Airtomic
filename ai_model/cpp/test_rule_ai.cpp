@@ -25,6 +25,10 @@ SensorInput makeSample(uint64_t tMs, int8_t pir, float distCm, int8_t vib, int16
   return s;
 }
 
+// ============================================================================
+// Original 10 Core Tests
+// ============================================================================
+
 void testPirWarmupSafety() {
   AirtomicRuleEngine engine(RuleAIConfig::demoFast());
   for (uint64_t t = 0; t <= 60000; t += 5000) {
@@ -56,13 +60,8 @@ void testLeaveRoomForgotAcAndLightWithBle() {
   bool verifiedOff = false;
 
   for (uint64_t t = 130000; t <= 480000; t += 5000) {
-    int8_t vib = verifiedOff ? 0 : (sawAutoOff ? 0 : 1);
-    int16_t light = verifiedOff ? 200 : (sawAutoOff ? 200 : 2600);
-    // Keep AC/Light ON until engine triggers auto-off, then simulate servo turning them OFF
-    if (sawAutoOff) {
-      vib = 0;
-      light = 200;
-    }
+    int8_t vib = sawAutoOff ? 0 : 1;
+    int16_t light = sawAutoOff ? 200 : 2600;
     RoomDecision d = engine.update(makeSample(t, 0, 85.0f, vib, light, true, -127));
     if (d.state == RoomState::ABSENT && d.confidence >= 0.75f) {
       sawAbsent = true;
@@ -241,9 +240,303 @@ void testRetryCapWhenServoFails() {
   assert(reachedMaxRetries);
 }
 
+// ============================================================================
+// Phase 1 Regression Tests (10 Edge-Case Tests)
+// ============================================================================
+
+void testFailedMaxRetriesResetsOnReturn() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+  // Absence #1: Servo fails twice -> FAILED_MAX_RETRIES
+  engine.update(makeSample(25000, 1, 30.0f, 1, 2600, true, -75));
+  bool reachedFail = false;
+  for (uint64_t t = 30000; t <= 240000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 2600, true, -127));
+    if (d.shouldTurnOffAc || d.shouldTurnOffLight) {
+      engine.notifyAutoOffTriggered(d.shouldTurnOffAc, d.shouldTurnOffLight, t);
+    }
+    if (d.verification == VerificationStatus::FAILED_MAX_RETRIES) {
+      reachedFail = true;
+    }
+  }
+  assert(reachedFail);
+
+  // Person returns home -> AWAKE must clear FAILED_MAX_RETRIES
+  RoomDecision dReturn;
+  for (uint64_t t = 245000; t <= 300000; t += 5000) {
+    dReturn = engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+  assert(dReturn.state == RoomState::AWAKE);
+  assert(dReturn.verification == VerificationStatus::NONE);
+
+  // Absence #2: Next day leaves again -> Auto-off MUST trigger again
+  engine.update(makeSample(305000, 1, 30.0f, 1, 2600, true, -75));
+  bool autoOffNextDay = false;
+  for (uint64_t t = 310000; t <= 450000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 2600, true, -127));
+    if (d.shouldTurnOffAc && d.shouldTurnOffLight) {
+      autoOffNextDay = true;
+      break;
+    }
+  }
+  assert(autoOffNextDay);
+}
+
+void testDemoFastAcSpindownNoDoublePress() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+  engine.update(makeSample(25000, 1, 30.0f, 1, 2600, true, -75));
+
+  int acPressCount = 0;
+  uint64_t firstPressMs = 0;
+  bool verifiedOff = false;
+  for (uint64_t t = 30000; t <= 180000; t += 5000) {
+    int8_t vib = 1;
+    int16_t light = 2600;
+    if (acPressCount >= 1) {
+      light = 200; // Light turns off immediately
+      // AC fan spins down for ~6-10s (latched vib=1 for two 5s packets, then 0)
+      vib = (t <= firstPressMs + 10000) ? 1 : 0;
+    }
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, vib, light, true, -127));
+    if (d.shouldTurnOffAc) {
+      ++acPressCount;
+      if (acPressCount == 1) {
+        firstPressMs = t;
+      }
+      engine.notifyAutoOffTriggered(d.shouldTurnOffAc, d.shouldTurnOffLight, t);
+    }
+    if (d.verification == VerificationStatus::VERIFIED_OFF) {
+      verifiedOff = true;
+    }
+  }
+  // Must press ONLY once — a 2nd press would toggle the AC back ON!
+  assert(acPressCount == 1);
+  assert(verifiedOff);
+}
+
+void testFastExitMissedByUltrasonicStillAutoOffWithBle() {
+  AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+  for (uint64_t t = 0; t <= 15000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+  // Entered earlier (sets hasDoorEvent_=true, motionConfirmedAfterDoor_=true)
+  engine.update(makeSample(20000, 1, 30.0f, 1, 2600, true, -60));
+  for (uint64_t t = 25000; t <= 120000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+
+  // Walks out fast -> HC-SR04 misses crossing (stays 85cm), phone BLE departs (-127),
+  // Light OFF + AC forgotten ON!
+  bool sawAlert = false;
+  bool sawAutoOffAc = false;
+  for (uint64_t t = 125000; t <= 720000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 150, true, -127));
+    if (d.shouldAlert) {
+      sawAlert = true;
+    }
+    if (d.shouldTurnOffAc) {
+      sawAutoOffAc = true;
+      assert(d.state == RoomState::ABSENT);
+      assert(d.confidence >= 0.75f);
+      break;
+    }
+  }
+  assert(sawAlert);
+  assert(sawAutoOffAc);
+}
+
+void testSleepingWithPhoneBtOffNeverTurnsOff() {
+  AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+  // BLE scanner is enabled, but user's phone BT is OFF since boot (never seen near).
+  for (uint64_t t = 0; t <= 15000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2400, true, -127));
+  }
+  engine.update(makeSample(20000, 1, 30.0f, 1, 2400, true, -127)); // entered
+  for (uint64_t t = 25000; t <= 90000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2400, true, -127));
+  }
+  // Turns off light and sleeps for 30 minutes with AC ON
+  for (uint64_t t = 95000; t <= 1895000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 150, true, -127));
+    assert(d.state != RoomState::ABSENT);
+    assert(!d.shouldTurnOffAc);
+  }
+}
+
+void testBootedInsideWithBtOffNeverAutoOff() {
+  // User is already in room at boot (NO door crossing since boot) and phone BT is OFF (NEVER_SEEN).
+  // Neither sleeping in the dark nor studying still with light ON should falsely trigger ABSENT.
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    for (uint64_t t = 0; t <= 30000; t += 5000) {
+      engine.update(makeSample(t, 1, 85.0f, 1, 2400, true, -127));
+    }
+    for (uint64_t t = 35000; t <= 1800000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 150, true, -127));
+      assert(d.state != RoomState::ABSENT);
+      assert(!d.shouldTurnOffAc);
+    }
+  }
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    for (uint64_t t = 0; t <= 30000; t += 5000) {
+      engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -127));
+    }
+    for (uint64_t t = 35000; t <= 1800000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 2600, true, -127));
+      assert(d.state != RoomState::ABSENT);
+      assert(!d.shouldTurnOffAc);
+      assert(!d.shouldTurnOffLight);
+    }
+  }
+}
+
+void testPuttingOnShoesAtOpenDoorThenLeaving() {
+  AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, false));
+  }
+  // Opens door at 25s and stays in doorway putting on shoes for 20s (> doorExitGraceMs=15s)
+  for (uint64_t t = 25000; t <= 45000; t += 5000) {
+    engine.update(makeSample(t, 1, 35.0f, 1, 2600, false));
+  }
+  // Walks out and closes door at 50s, forgetting AC & Light ON (even without BLE)
+  bool triggeredAutoOff = false;
+  for (uint64_t t = 50000; t <= 600000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 2600, false));
+    if (d.shouldTurnOffAc && d.shouldTurnOffLight) {
+      triggeredAutoOff = true;
+      assert(d.state == RoomState::ABSENT);
+      assert(d.confidence >= 0.75f);
+      break;
+    }
+  }
+  assert(triggeredAutoOff);
+}
+
+void testDoorProppedOpenPersonLeavesWithBle() {
+  // Covers TC-E02: Door propped open continuously; person leaves through open door with phone.
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  for (uint64_t t = 0; t <= 15000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 1, 2600, true, -60));
+  }
+  // Door propped open (35cm) past doorAjarTimeoutMs (30s) while person is inside moving
+  for (uint64_t t = 20000; t <= 60000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 35.0f, 1, 2600, true, -60));
+    assert(d.state == RoomState::AWAKE);
+  }
+  // Person leaves through already-open door (dist stays 35cm, PIR=0, BLE departs)
+  bool sawAutoOff = false;
+  for (uint64_t t = 65000; t <= 240000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 35.0f, 1, 2600, true, -127));
+    assert(d.doorOpenTooLong);
+    if (d.shouldTurnOffAc && d.shouldTurnOffLight) {
+      sawAutoOff = true;
+      break;
+    }
+  }
+  assert(sawAutoOff);
+}
+
+void testHighUltrasonicReflectionsDoNotCorruptBaseline() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  for (uint64_t t = 0; t <= 15000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 0, 200, false));
+  }
+  // 3 consecutive high readings (200cm > doorMaxAutoBaselineCm=160cm)
+  for (uint64_t t = 20000; t <= 30000; t += 5000) {
+    engine.update(makeSample(t, 1, 200.0f, 0, 200, false));
+  }
+  // Returning to normal 85cm must NOT look like doorOpenTooLong!
+  for (uint64_t t = 35000; t <= 155000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 85.0f, 0, 200, false));
+    assert(std::fabs(d.doorBaselineCm - 85.0f) < 1.0f);
+    assert(!d.doorOpenTooLong);
+  }
+}
+
+void testRemoteDashboardOffAndDarkExitRuleAndTempTrend() {
+  RuleAIConfig cfg = RuleAIConfig::demoFast();
+  cfg.lightInverted = true; // Verify active-low KY-018 mode (bright -> low ADC)
+  AirtomicRuleEngine engine(cfg);
+
+  // Bright light on KY-018 = low ADC (400), AC ON, temp starts at 28.0°C
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 85.0f, 1, 400, false, -127, 28.0f));
+    assert(d.lightOn);
+  }
+  // After 30s (tempTrendWindowMs in demoFast), temp drops by 0.8°C -> RULE_TEMP_AC_COOLING
+  RoomDecision dCool = engine.update(makeSample(30000, 1, 85.0f, 1, 400, false, -127, 27.2f));
+  assert((dCool.activeRules & RULE_TEMP_AC_COOLING) != 0);
+
+  // Person exits door at 35s
+  engine.update(makeSample(35000, 1, 30.0f, 1, 400, false, -127, 27.2f));
+  // Remote Dashboard turns off the light at 40s (dark on KY-018 -> high ADC 3800)
+  engine.notifyRemoteOffTriggered(false, true, 40000);
+  RoomDecision dRemote = engine.update(makeSample(40000, 0, 85.0f, 1, 3800, false, -127, 27.2f));
+  assert(!dRemote.lightOn);
+  assert((dRemote.activeRules & RULE_LIGHT_HUMAN_TOGGLED) == 0);
+  assert(dRemote.verification == VerificationStatus::NONE);
+
+  // Room is now dark with AC still ON after door exit -> RULE_DARK_ABSENT_AFTER_DOOR + auto-off AC
+  bool sawDarkAbsentRule = false;
+  bool autoOffAcOnly = false;
+  for (uint64_t t = 45000; t <= 180000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 1, 3800, false, -127, 27.2f));
+    if ((d.activeRules & RULE_DARK_ABSENT_AFTER_DOOR) != 0) {
+      sawDarkAbsentRule = true;
+    }
+    if (d.shouldTurnOffAc) {
+      autoOffAcOnly = true;
+      assert(!d.shouldTurnOffLight);
+      break;
+    }
+  }
+  assert(sawDarkAbsentRule);
+  assert(autoOffAcOnly);
+}
+
+void testHumanTurnsLightBackOnRightAfterAutoOff() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    engine.update(makeSample(t, 1, 85.0f, 0, 2600, false));
+  }
+  engine.update(makeSample(25000, 1, 30.0f, 0, 2600, false));
+
+  bool triggeredOff = false;
+  uint64_t offAtMs = 0;
+  for (uint64_t t = 30000; t <= 180000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 85.0f, 0, 2600, false));
+    if (d.shouldTurnOffLight) {
+      triggeredOff = true;
+      offAtMs = t;
+      engine.notifyAutoOffTriggered(false, true, t);
+      break;
+    }
+  }
+  assert(triggeredOff);
+
+  // Light turns OFF -> suppressed (not human toggle)
+  RoomDecision dOff = engine.update(makeSample(offAtMs + 5000, 0, 85.0f, 0, 200, false));
+  assert(!dOff.lightOn);
+  assert((dOff.activeRules & RULE_LIGHT_HUMAN_TOGGLED) == 0);
+
+  // Human returns 10s later and switches light back ON -> must register RULE_LIGHT_HUMAN_TOGGLED
+  RoomDecision dBackOn = engine.update(makeSample(offAtMs + 10000, 1, 85.0f, 0, 2600, false));
+  assert(dBackOn.lightOn);
+  assert((dBackOn.activeRules & RULE_LIGHT_HUMAN_TOGGLED) != 0);
+  assert(dBackOn.state == RoomState::AWAKE);
+}
+
 } // namespace
 
 int main() {
+  // Original 10 core tests
   testPirWarmupSafety();
   testLeaveRoomForgotAcAndLightWithBle();
   testLeaveRoomWithoutBle();
@@ -255,6 +548,18 @@ int main() {
   testSensorFaultsGraceful();
   testRetryCapWhenServoFails();
 
-  std::cout << "All 10 C++ AirtomicRuleAI tests passed!\n";
+  // Phase 1 regression tests
+  testFailedMaxRetriesResetsOnReturn();
+  testDemoFastAcSpindownNoDoublePress();
+  testFastExitMissedByUltrasonicStillAutoOffWithBle();
+  testSleepingWithPhoneBtOffNeverTurnsOff();
+  testBootedInsideWithBtOffNeverAutoOff();
+  testPuttingOnShoesAtOpenDoorThenLeaving();
+  testDoorProppedOpenPersonLeavesWithBle();
+  testHighUltrasonicReflectionsDoNotCorruptBaseline();
+  testRemoteDashboardOffAndDarkExitRuleAndTempTrend();
+  testHumanTurnsLightBackOnRightAfterAutoOff();
+
+  std::cout << "All 20 C++ AirtomicRuleAI tests passed!\n";
   return 0;
 }

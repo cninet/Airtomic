@@ -43,6 +43,7 @@ enum RuleFlag : uint32_t {
   RULE_LIGHT_ON_WHILE_IDLE = 1u << 12,
   RULE_LIGHT_HUMAN_TOGGLED = 1u << 13,
   RULE_TEMP_AC_COOLING = 1u << 14,
+  RULE_DARK_ABSENT_AFTER_DOOR = 1u << 15,
 };
 
 struct SensorInput {
@@ -60,23 +61,27 @@ struct SensorInput {
 
 struct RuleAIConfig {
   // Light detection (supports either BH1750 lux or LDR lightRaw)
-  bool lightInverted = false;        // False if higher ADC = brighter (airtomic/README.md)
+  // NOTE: Set true if using an active-low LDR module such as KY-018 (bright -> low ADC).
+  bool lightInverted = false;
   int16_t lightRawOnThreshold = 1800;
   int16_t lightRawOffThreshold = 1400;
   float luxOnThreshold = 60.0f;
   float luxOffThreshold = 35.0f;
 
-  // AC detection via debounced SW-420 vibration (+ optional DHT cooling cue)
-  uint8_t vibWindowSize = 4;         // Sliding window size (4 * 5s = 20s)
-  uint8_t vibOnMinHits = 2;          // Minimum 1s inside window to turn AC -> ON
-  uint32_t acVibOffGraceMs = 15000;  // Continuous vib=0 time before AC -> OFF
+  // AC detection via debounced SW-420/KY-002 vibration (+ multi-minute DHT cooling trend)
+  uint8_t vibWindowSize = 4;           // Sliding window size (4 * 5s = 20s)
+  uint8_t vibOnMinHits = 2;            // Minimum 1s inside window to turn AC -> ON
+  uint32_t acVibOffGraceMs = 15000;    // Continuous vib=0 time before AC -> OFF
+  uint32_t tempTrendWindowMs = 120000; // Window for DHT cooling trend check (2 min)
 
   // HC-SR04 doorway baseline & event detection
   DoorTriggerMode doorTriggerMode = DoorTriggerMode::SHORTER_ONLY;
-  float doorBaselineCm = -1.0f;      // <=0 enables auto-calibration from steady readings
-  float doorTriggerDeltaCm = 20.0f;  // Delta from baseline indicating doorway crossing/open
-  float doorNoiseMarginCm = 8.0f;    // Stable margin for slow baseline EMA adaptation
-  uint32_t doorExitGraceMs = 15000;  // Post-door grace for trailing PIR hold time
+  float doorBaselineCm = -1.0f;             // <=0 enables auto-calibration from steady readings
+  float doorMaxAutoBaselineCm = 160.0f;     // Cap upward boot recovery to realistic doorway width
+  uint32_t doorBootRecoveryWindowMs = 60000; // Allow upward baseline recovery only right after boot
+  float doorTriggerDeltaCm = 20.0f;         // Delta from baseline indicating doorway crossing/open
+  float doorNoiseMarginCm = 8.0f;           // Stable margin for slow baseline EMA adaptation
+  uint32_t doorExitGraceMs = 15000;         // Post-door grace for trailing PIR hold time
   uint32_t doorAjarTimeoutMs = 120000;
 
   // BLE RSSI filtering (used only when bleScannerEnabled == true)
@@ -86,19 +91,20 @@ struct RuleAIConfig {
   uint32_t bleLostTimeoutMs = 45000;
 
   // Temporal human-presence windows
-  uint32_t awakeHoldMs = 60000;          // PIR=1 keeps AWAKE strongly supported
-  uint32_t stillTransitionMs = 180000;   // 3 min: transition zone before prolonged stillness
-  uint32_t noDoorLongIdleMs = 900000;    // 15 min idle with no door event seen since boot
-  uint32_t darkAbsentAfterDoorMs = 90000;
+  uint32_t awakeHoldMs = 60000;           // PIR=1 keeps AWAKE strongly supported
+  uint32_t stillTransitionMs = 180000;    // 3 min: transition zone before prolonged stillness
+  uint32_t noDoorLongIdleMs = 900000;     // 15 min idle with no door event seen since boot
+  uint32_t darkAbsentAfterDoorMs = 90000; // Dark room + unconfirmed door exit confirmation window
   uint32_t lightHumanToggleWindowMs = 45000;
 
   // Softmax confidence & ABSENT confirmation / safety gating
   float softmaxTemp = 2.0f;
   float absentScoreMargin = 0.8f;    // Require clear lead over AWAKE/SLEEPING to declare ABSENT
   float minAutoOffConf = 0.75f;
-  uint32_t alertDelayMs = 60000;     // Alert LINE/Discord after 60s of ABSENT + wasting energy
-  uint32_t absentConfirmMs = 180000; // Auto-off Servo after 3 min of continuous ABSENT
-  uint32_t verifyWaitMs = 20000;     // Wait up to 20s after Servo press to verify off
+  uint32_t alertDelayMs = 60000;     // Alert LINE/Discord after 60s of confident ABSENT + wasting energy
+  uint32_t absentConfirmMs = 180000; // Auto-off Servo after 3 min of continuous confident ABSENT
+  // Must exceed (AC spin-down time + 5s packet latch + acVibOffGraceMs) to avoid toggling AC back ON!
+  uint32_t verifyWaitMs = 40000;
   uint32_t autoOffCooldownMs = 60000;
   uint8_t maxAutoOffRetries = 2;
 
@@ -107,6 +113,9 @@ struct RuleAIConfig {
   // Fast timings for live demo / testing (without waiting 3+ minutes)
   static RuleAIConfig demoFast() {
     RuleAIConfig c;
+    c.acVibOffGraceMs = 8000;
+    c.tempTrendWindowMs = 30000;
+    c.doorBootRecoveryWindowMs = 45000;
     c.doorExitGraceMs = 10000;
     c.doorAjarTimeoutMs = 30000;
     c.bleLostTimeoutMs = 15000;
@@ -117,8 +126,8 @@ struct RuleAIConfig {
     c.lightHumanToggleWindowMs = 15000;
     c.alertDelayMs = 15000;
     c.absentConfirmMs = 30000;
-    c.verifyWaitMs = 15000;
-    c.autoOffCooldownMs = 20000;
+    c.verifyWaitMs = 25000;
+    c.autoOffCooldownMs = 30000;
     return c;
   }
 };
@@ -158,11 +167,16 @@ class AirtomicRuleEngine {
   const RuleAIConfig &config() const { return cfg_; }
 
   // Call for each new reading (every ~5s from SensorNode + Gateway local sensors).
+  // Maintain one AirtomicRuleEngine instance per node_id (SN01, SN02, SN03...).
   RoomDecision update(const SensorInput &input);
 
-  // Inform the AI when the Gateway itself toggled a servo, so the resulting
+  // Inform the AI when the Gateway itself triggered an AUTO-OFF servo press, so the resulting
   // light/AC change is not mistaken for a human toggling the switch, and start verification.
   void notifyAutoOffTriggered(bool targetedAc, bool targetedLight, uint64_t timestampMs);
+
+  // Inform the AI when a MANUAL/REMOTE OFF command from the Dashboard (/cmd/<node_id>) was
+  // executed, suppressing false RULE_LIGHT_HUMAN_TOGGLED without consuming auto-off retries.
+  void notifyRemoteOffTriggered(bool targetedAc, bool targetedLight, uint64_t timestampMs);
 
  private:
   void updateAppliances(const SensorInput &input);
@@ -174,7 +188,6 @@ class AirtomicRuleEngine {
   RuleAIConfig cfg_;
   bool initialized_ = false;
   uint64_t firstSeenMs_ = 0;
-  uint64_t lastSampleMs_ = 0;
 
   // Appliance states
   bool acOn_ = false;
@@ -185,15 +198,17 @@ class AirtomicRuleEngine {
   bool hasLastVibOne_ = false;
   uint64_t lastVibOneMs_ = 0;
 
-  bool hasPrevTemp_ = false;
-  float prevTempC_ = NAN;
+  bool hasTempAnchor_ = false;
+  float tempAnchorC_ = NAN;
+  uint64_t tempAnchorMs_ = 0;
+  float lastTempDeltaC_ = 0.0f;
 
   // Human light interaction tracking
   bool hasLastLightToggle_ = false;
   uint64_t lastHumanLightToggleMs_ = 0;
   bool lastLightToggleWasOn_ = false;
-  bool suppressLightToggleUntilMsValid_ = false;
-  uint64_t suppressLightToggleUntilMs_ = 0;
+  bool suppressLightToggleValid_ = false;
+  uint64_t suppressLightToggleStartMs_ = 0;
 
   // PIR motion tracking
   bool hasEverSeenMotion_ = false;
@@ -224,6 +239,8 @@ class AirtomicRuleEngine {
   // Temporal ABSENT & actuation verification
   bool inAbsentState_ = false;
   uint64_t absentStartedMs_ = 0;
+  bool inConfidentAbsent_ = false;
+  uint64_t confidentAbsentStartedMs_ = 0;
   bool alertSentForCurrentAbsence_ = false;
 
   VerificationStatus verification_ = VerificationStatus::NONE;
