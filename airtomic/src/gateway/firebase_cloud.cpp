@@ -136,7 +136,11 @@ bool cloudConfigured() {
          strncmp(FB_DB_URL, "https://", 8) == 0 && FB_DB_URL[8];
 }
 
-bool publishToFirebase(const NodeMsg &reading, const char *historyId, int lightRaw, int pir) {
+bool publishToFirebase(const NodeMsg &reading,
+                       const char *historyId,
+                       int lightRaw,
+                       int pir,
+                       const AiTelemetry &ai) {
   if (!cloudConfigured() || WiFi.status() != WL_CONNECTED || !networkTimeReady()) return false;
   if ((idToken.isEmpty() || millis() - tokenAtMs >= TokenRefreshMs) && !signIn()) return false;
 
@@ -151,6 +155,11 @@ bool publishToFirebase(const NodeMsg &reading, const char *historyId, int lightR
   // The LDR reports its ADC reading. Dashboard fields without a sensor are omitted.
   if (lightRaw >= 0) telemetry["light_raw"] = lightRaw;
   if (pir >= 0) telemetry["pir"] = pir;
+  telemetry["rssi"] = ai.rssi;
+  telemetry["state"] = ai.state ? ai.state : "AWAKE";
+  telemetry["conf"] = roundf(ai.conf * 100.0f) / 100.0f;
+  telemetry["ac"] = ai.acOn ? "ON" : "OFF";
+  telemetry["light"] = ai.lightOn ? "ON" : "OFF";
   telemetry["ts"][".sv"] = "timestamp";
 
   String body;

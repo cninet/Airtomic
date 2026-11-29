@@ -6,7 +6,8 @@ export interface TelemetryData {
   hum: number;
   vib: number;
   dist: number;
-  lux: number;
+  lux?: number;
+  light_raw?: number;
   pir: number;
   rssi: number;
   state: 'AWAKE' | 'SLEEPING' | 'ABSENT';

@@ -65,7 +65,12 @@ export default function AirtomicDashboard() {
     }
   };
 
-  const luxText = data.lux == null ? '-' : data.lux < 0 ? 'ไม่พบเซนเซอร์' : `${data.lux} Lux`;
+  const lightText =
+    data.lux != null
+      ? (data.lux < 0 ? 'ไม่พบเซนเซอร์' : `${data.lux} Lux`)
+      : data.light_raw != null
+        ? (data.light_raw < 0 ? 'ไม่พบเซนเซอร์' : `ADC ${data.light_raw}`)
+        : '-';
 
   const isWastingEnergy = data.state === 'ABSENT' && (data.ac === 'ON' || data.light === 'ON');
 
@@ -204,7 +209,7 @@ export default function AirtomicDashboard() {
               <div>
                 <p className="font-medium text-slate-900">ไฟส่องสว่าง (Light)</p>
                 <p className={`text-xs ${data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
-                  สถานะ: {data.light === 'ON' ? `เปิดอยู่ (${luxText})` : 'ปิดแล้ว'}
+                  สถานะ: {data.light === 'ON' ? `เปิดอยู่ (${lightText})` : 'ปิดแล้ว'}
                 </p>
               </div>
               <button
@@ -222,7 +227,7 @@ export default function AirtomicDashboard() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <SensorCard icon={<Thermometer className="text-orange-500" />} title="อุณหภูมิหน้าแอร์" value={`${data.temp} °C`} sub="DHT22 (SN01)" />
           <SensorCard icon={<Droplets className="text-cyan-600" />} title="ความชื้นสัมพัทธ์" value={`${data.hum} %`} sub="DHT22 (SN01)" />
-          <SensorCard icon={<Sun className="text-amber-500" />} title="ความสว่างในห้อง" value={luxText} sub="BH1750 (GW01)" />
+          <SensorCard icon={<Sun className="text-amber-500" />} title="ความสว่างในห้อง" value={lightText} sub={data.lux != null ? 'BH1750 (GW01)' : 'LDR (GW01)'} />
           <SensorCard icon={<CheckCircle2 className="text-emerald-600" />} title="ความปลอดภัยระบบ" value="Privacy-First" sub="No Camera / Non-Invasive" />
         </div>
 
