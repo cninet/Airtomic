@@ -7,6 +7,7 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdarg>
 #include <cstring>
 
 #include "AirtomicRuleAI.h"
@@ -22,17 +23,43 @@ constexpr size_t kCloudQueueDepth = 32;
 constexpr size_t kMaxAiNodes = 8;
 // Set true during live demo to use 30s ABSENT confirmation instead of 3 minutes.
 constexpr bool kUseDemoFastAi = false;
-constexpr size_t kAlertQueueDepth = 8;
-// Minimum gap between two Discord alerts of the same kind for the same node.
-constexpr uint32_t kAlertCooldownMs = 10UL * 60 * 1000;
+// ---- Discord notifications ----
+constexpr size_t kAlertQueueDepth = 16;
 constexpr int kDiscordMaxAttempts = 3;
+// Minimum gap between two wasting / door alerts for the same node.
+constexpr uint32_t kAlertCooldownMs = 10UL * 60 * 1000;
+// Occupancy (enter / leave) messages: at most one per node per this gap. A
+// change inside the gap is reported once the gap passes, if it still holds.
+constexpr uint32_t kOccupancyMinGapMs = 60UL * 1000;
+// Temperature / humidity alerts with hysteresis so values hovering near the
+// threshold do not spam the channel.
+constexpr float kTempHighC = 30.0f;
+constexpr float kTempClearC = 29.0f;
+constexpr float kHumHighPct = 80.0f;
+constexpr float kHumClearPct = 75.0f;
+// Periodic per-node summary (counted from boot, not aligned to the clock).
+constexpr uint32_t kSummaryIntervalMs = 60UL * 60 * 1000;
+// Wi-Fi drops shorter than this do not produce a "back online" message.
+constexpr uint32_t kMinOfflineReportMs = 30UL * 1000;
+// Gaps between packets longer than this are not counted in summary durations.
+constexpr uint32_t kMaxStatGapMs = 60UL * 1000;
 
 enum AlertKind : uint8_t { kAlertWasting = 0, kAlertDoorOpen = 1, kAlertKindCount };
 
 struct AlertMsg {
-  char nodeId[NODE_ID_LEN];
-  AlertKind kind;
-  float doorBaselineCm;
+  char text[640];  // Thai UTF-8 is 3 bytes per character
+};
+
+struct SummaryStats {
+  uint32_t samples = 0;
+  uint32_t tempCount = 0;
+  float tempSum = 0.0f;
+  float tempMin = 0.0f;
+  float tempMax = 0.0f;
+  uint32_t humCount = 0;
+  float humSum = 0.0f;
+  uint32_t occupiedMs = 0;
+  uint32_t wastingMs = 0;
 };
 
 struct ReceivedPacket {
@@ -61,6 +88,15 @@ struct NodeAiSlot {
   bool doorWasOpen = false;
   bool alerted[kAlertKindCount] = {};
   uint32_t lastAlertMs[kAlertKindCount] = {};
+  bool occupancyKnown = false;
+  bool reportedOccupied = false;
+  bool occupancyAlerted = false;
+  uint32_t lastOccupancyAlertMs = 0;
+  bool tempHigh = false;
+  bool humHigh = false;
+  bool hasLastPacket = false;
+  uint32_t lastPacketMs = 0;
+  SummaryStats stats;
 };
 
 QueueHandle_t radioQueue = nullptr;
@@ -92,22 +128,170 @@ NodeAiSlot *getSlotForNode(const char *nodeId) {
   return nullptr;
 }
 
-// Queues a Discord alert unless the same kind fired for this node recently.
-// Non-blocking: the HTTPS request happens in discordTask.
-void queueAlert(NodeAiSlot &slot, AlertKind kind, float doorBaselineCm, uint32_t now) {
-  if (alertQueue == nullptr) return;
-  if (slot.alerted[kind] && now - slot.lastAlertMs[kind] < kAlertCooldownMs) return;
-
-  AlertMsg alert = {};
-  std::strncpy(alert.nodeId, slot.nodeId, NODE_ID_LEN - 1);
-  alert.kind = kind;
-  alert.doorBaselineCm = doorBaselineCm;
-  if (xQueueSend(alertQueue, &alert, 0) != pdPASS) {
-    Serial.println("Discord alert queue full; alert dropped");
-    return;
+// Queues a printf-style Discord message. Non-blocking: the HTTPS request
+// happens in discordTask. Returns false when Discord is off or the queue is full.
+bool queueDiscord(const char *format, ...) __attribute__((format(printf, 1, 2)));
+bool queueDiscord(const char *format, ...) {
+  if (alertQueue == nullptr) return false;
+  AlertMsg msg = {};
+  va_list args;
+  va_start(args, format);
+  vsnprintf(msg.text, sizeof(msg.text), format, args);
+  va_end(args);
+  if (xQueueSend(alertQueue, &msg, 0) != pdPASS) {
+    Serial.println("Discord queue full; message dropped");
+    return false;
   }
+  return true;
+}
+
+bool cooldownPassed(const NodeAiSlot &slot, AlertKind kind, uint32_t now) {
+  return !slot.alerted[kind] || now - slot.lastAlertMs[kind] >= kAlertCooldownMs;
+}
+
+void markAlerted(NodeAiSlot &slot, AlertKind kind, uint32_t now) {
   slot.alerted[kind] = true;
   slot.lastAlertMs[kind] = now;
+}
+
+void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
+  // shouldAlert fires only once per absence.
+  if (decision.shouldAlert && cooldownPassed(slot, kAlertWasting, now) &&
+      queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\n"
+                   "แอร์: %s · ไฟ: %s\nกรุณาตรวจสอบและปิดเพื่อประหยัดพลังงาน",
+                   slot.nodeId, decision.acOn ? "เปิด" : "ปิด",
+                   decision.lightOn ? "เปิด" : "ปิด")) {
+    markAlerted(slot, kAlertWasting, now);
+  }
+
+  // doorOpenTooLong stays true while the door is open: alert on the rising edge.
+  if (decision.doorOpenTooLong && !slot.doorWasOpen && cooldownPassed(slot, kAlertDoorOpen, now) &&
+      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\n(ระยะปกติ %.0f cm)",
+                   slot.nodeId, decision.doorBaselineCm)) {
+    markAlerted(slot, kAlertDoorOpen, now);
+  }
+  slot.doorWasOpen = decision.doorOpenTooLong;
+
+  // Enter / leave. The first decision after boot only sets the baseline.
+  const bool occupied = decision.state != airtomic_ai::RoomState::ABSENT;
+  if (!slot.occupancyKnown) {
+    slot.occupancyKnown = true;
+    slot.reportedOccupied = occupied;
+  } else if (occupied != slot.reportedOccupied &&
+             (!slot.occupancyAlerted || now - slot.lastOccupancyAlertMs >= kOccupancyMinGapMs)) {
+    const bool sent = occupied
+        ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง** (%s)", slot.nodeId,
+                       decision.state == airtomic_ai::RoomState::SLEEPING ? "กำลังนอน" : "ตื่นอยู่")
+        : queueDiscord("⚪ **[%s] ห้องว่างแล้ว**%s", slot.nodeId,
+                       decision.acOn || decision.lightOn ? " (แอร์/ไฟยังเปิดอยู่)" : "");
+    if (sent) {
+      slot.reportedOccupied = occupied;
+      slot.occupancyAlerted = true;
+      slot.lastOccupancyAlertMs = now;
+    }
+  }
+}
+
+void notifyClimate(NodeAiSlot &slot, const NodeMsg &reading) {
+  if (std::isfinite(reading.temp)) {
+    if (!slot.tempHigh && reading.temp >= kTempHighC) {
+      if (queueDiscord("🌡️ **[%s] อุณหภูมิสูง %.1f°C** (เกณฑ์ %.0f°C)",
+                       slot.nodeId, reading.temp, kTempHighC)) {
+        slot.tempHigh = true;
+      }
+    } else if (slot.tempHigh && reading.temp <= kTempClearC) {
+      if (queueDiscord("✅ [%s] อุณหภูมิกลับมาปกติ %.1f°C", slot.nodeId, reading.temp)) {
+        slot.tempHigh = false;
+      }
+    }
+  }
+  if (std::isfinite(reading.hum)) {
+    if (!slot.humHigh && reading.hum >= kHumHighPct) {
+      if (queueDiscord("💧 **[%s] ความชื้นสูง %.0f%%** (เกณฑ์ %.0f%%)",
+                       slot.nodeId, reading.hum, kHumHighPct)) {
+        slot.humHigh = true;
+      }
+    } else if (slot.humHigh && reading.hum <= kHumClearPct) {
+      if (queueDiscord("✅ [%s] ความชื้นกลับมาปกติ %.0f%%", slot.nodeId, reading.hum)) {
+        slot.humHigh = false;
+      }
+    }
+  }
+}
+
+void accumulateStats(NodeAiSlot &slot, const NodeMsg &reading,
+                     const airtomic_ai::RoomDecision &decision, uint32_t now) {
+  SummaryStats &s = slot.stats;
+  ++s.samples;
+  if (std::isfinite(reading.temp)) {
+    if (s.tempCount == 0 || reading.temp < s.tempMin) s.tempMin = reading.temp;
+    if (s.tempCount == 0 || reading.temp > s.tempMax) s.tempMax = reading.temp;
+    s.tempSum += reading.temp;
+    ++s.tempCount;
+  }
+  if (std::isfinite(reading.hum)) {
+    s.humSum += reading.hum;
+    ++s.humCount;
+  }
+  if (slot.hasLastPacket) {
+    const uint32_t dt = now - slot.lastPacketMs;
+    if (dt <= kMaxStatGapMs) {
+      if (decision.state != airtomic_ai::RoomState::ABSENT) s.occupiedMs += dt;
+      if (decision.wastingEnergy) s.wastingMs += dt;
+    }
+  }
+  slot.hasLastPacket = true;
+  slot.lastPacketMs = now;
+}
+
+void sendSummaries() {
+  const unsigned periodMin = kSummaryIntervalMs / 60000UL;
+  for (auto &slot : aiSlots) {
+    if (!slot.used) continue;
+    const SummaryStats &s = slot.stats;
+    bool sent;
+    if (s.samples == 0) {
+      sent = queueDiscord("📊 **[%s] สรุป %u นาทีที่ผ่านมา**\n❗ ไม่ได้รับข้อมูลจาก node นี้เลย",
+                          slot.nodeId, periodMin);
+    } else {
+      char temp[160] = "🌡️ อุณหภูมิ: ไม่มีข้อมูล";
+      if (s.tempCount > 0) {
+        snprintf(temp, sizeof(temp), "🌡️ อุณหภูมิเฉลี่ย %.1f°C (%.1f–%.1f)",
+                 s.tempSum / s.tempCount, s.tempMin, s.tempMax);
+      }
+      char hum[128] = "💧 ความชื้น: ไม่มีข้อมูล";
+      if (s.humCount > 0) snprintf(hum, sizeof(hum), "💧 ความชื้นเฉลี่ย %.0f%%", s.humSum / s.humCount);
+      sent = queueDiscord("📊 **[%s] สรุป %u นาทีที่ผ่านมา**\n%s\n%s\n"
+                          "👤 มีคนอยู่ %lu นาที\n⚡ ห้องว่างแต่เปิดแอร์/ไฟ %lu นาที\n📨 ข้อมูล %lu ครั้ง",
+                          slot.nodeId, periodMin, temp, hum,
+                          static_cast<unsigned long>(s.occupiedMs / 60000UL),
+                          static_cast<unsigned long>(s.wastingMs / 60000UL),
+                          static_cast<unsigned long>(s.samples));
+    }
+    if (sent) slot.stats = SummaryStats{};
+  }
+}
+
+void notifyWifiChanges(uint32_t now) {
+  static bool wasConnected = false;
+  static bool everConnected = false;
+  static uint32_t disconnectedAt = 0;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected == wasConnected) return;
+  wasConnected = connected;
+
+  if (!connected) {
+    disconnectedAt = now;
+    return;
+  }
+  if (!everConnected) {
+    everConnected = true;
+    queueDiscord("🟢 **Gateway ออนไลน์แล้ว**\nWi-Fi: %s · สัญญาณ %d dBm",
+                 WiFi.SSID().c_str(), WiFi.RSSI());
+  } else if (now - disconnectedAt >= kMinOfflineReportMs) {
+    queueDiscord("🔄 **Gateway กลับมาออนไลน์** หลังหลุดไป %lu วินาที\nสัญญาณ %d dBm",
+                 static_cast<unsigned long>((now - disconnectedAt) / 1000UL), WiFi.RSSI());
+  }
 }
 
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
@@ -205,14 +389,10 @@ void handlePacket(const ReceivedPacket &packet) {
     aiInput.rssi = -127;
     decision = aiEngine->update(aiInput);
 
-    // Queue alerts before any early return below: shouldAlert fires only once
-    // per absence. doorOpenTooLong stays true while the door is open, so only
-    // alert on its rising edge.
-    if (decision.shouldAlert) queueAlert(*slot, kAlertWasting, 0.0f, now);
-    if (decision.doorOpenTooLong && !slot->doorWasOpen) {
-      queueAlert(*slot, kAlertDoorOpen, decision.doorBaselineCm, now);
-    }
-    slot->doorWasOpen = decision.doorOpenTooLong;
+    // Notify before any early return below, since some AI events fire only once.
+    notifyAiEvents(*slot, decision, now);
+    notifyClimate(*slot, reading);
+    accumulateStats(*slot, reading, decision, now);
   }
 
   upload.ai.state = airtomic_ai::roomStateToString(decision.state);
@@ -282,43 +462,26 @@ void uploadTask(void *) {
   }
 }
 
-void formatAlert(const AlertMsg &alert, char *out, size_t size) {
-  switch (alert.kind) {
-    case kAlertWasting:
-      snprintf(out, size,
-               "⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\nกรุณาตรวจสอบและปิดเพื่อประหยัดพลังงาน",
-               alert.nodeId);
-      break;
-    case kAlertDoorOpen:
-      snprintf(out, size,
-               "🚪 **[%s] ประตูเปิดค้างนานเกินไป**\n(ระยะปกติ %.0f cm)",
-               alert.nodeId, alert.doorBaselineCm);
-      break;
-    default:
-      snprintf(out, size, "[%s] Airtomic alert", alert.nodeId);
-  }
-}
-
 void discordTask(void *) {
+  static AlertMsg msg;  // static: keep the 640-byte buffer off the task stack
   for (;;) {
-    AlertMsg alert;
-    if (xQueueReceive(alertQueue, &alert, portMAX_DELAY) != pdPASS) continue;
+    if (xQueueReceive(alertQueue, &msg, portMAX_DELAY) != pdPASS) continue;
 
-    char content[256];
-    formatAlert(alert, content, sizeof(content));
     for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
       while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
-      const int status = sendDiscord(content);
+      const int status = sendDiscord(msg.text);
       if (status >= 200 && status < 300) {
-        Serial.printf("Discord alert sent for %s\n", alert.nodeId);
+        Serial.println("Discord message sent");
         break;
       }
-      Serial.printf("Discord alert failed (%d), attempt %d/%d\n",
+      Serial.printf("Discord send failed (%d), attempt %d/%d\n",
                     status, attempt, kDiscordMaxAttempts);
       // 4xx other than 429 (rate limit) means a bad webhook; retrying won't help.
       if (status >= 400 && status < 500 && status != 429) break;
       vTaskDelay(pdMS_TO_TICKS(5000 * attempt));
     }
+    // Stay well under Discord's webhook rate limit (about 5 requests / 2 s).
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 }  // namespace
@@ -379,6 +542,15 @@ void loop() {
       Serial.println("Gateway Wi-Fi disconnected");
     }
     lastChannel = channel;
+  }
+
+  // Notification state lives in this task only, so no locking is needed.
+  const uint32_t now = millis();
+  notifyWifiChanges(now);
+  static uint32_t lastSummaryMs = 0;
+  if (now - lastSummaryMs >= kSummaryIntervalMs) {
+    lastSummaryMs = now;
+    sendSummaries();
   }
 
   ReceivedPacket packet;
