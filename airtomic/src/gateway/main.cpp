@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "AirtomicRuleAI.h"
+#include "discord_notify.h"
 #include "firebase_cloud.h"
 #include "local_sensors.h"
 #include "messages.h"
@@ -21,6 +22,18 @@ constexpr size_t kCloudQueueDepth = 32;
 constexpr size_t kMaxAiNodes = 8;
 // Set true during live demo to use 30s ABSENT confirmation instead of 3 minutes.
 constexpr bool kUseDemoFastAi = false;
+constexpr size_t kAlertQueueDepth = 8;
+// Minimum gap between two Discord alerts of the same kind for the same node.
+constexpr uint32_t kAlertCooldownMs = 10UL * 60 * 1000;
+constexpr int kDiscordMaxAttempts = 3;
+
+enum AlertKind : uint8_t { kAlertWasting = 0, kAlertDoorOpen = 1, kAlertKindCount };
+
+struct AlertMsg {
+  char nodeId[NODE_ID_LEN];
+  AlertKind kind;
+  float doorBaselineCm;
+};
 
 struct ReceivedPacket {
   NodeMsg reading;
@@ -45,10 +58,14 @@ struct NodeAiSlot {
       kUseDemoFastAi ? airtomic_ai::RuleAIConfig::demoFast()
                      : airtomic_ai::RuleAIConfig::roomDefault()};
   bool used = false;
+  bool doorWasOpen = false;
+  bool alerted[kAlertKindCount] = {};
+  uint32_t lastAlertMs[kAlertKindCount] = {};
 };
 
 QueueHandle_t radioQueue = nullptr;
 QueueHandle_t cloudQueue = nullptr;
+QueueHandle_t alertQueue = nullptr;
 RecentPacket recent[kRecentCount] = {};
 size_t recentIndex = 0;
 NodeAiSlot aiSlots[kMaxAiNodes];
@@ -57,10 +74,10 @@ uint32_t bootIdHigh = 0;
 uint32_t bootIdLow = 0;
 uint32_t uploadSequence = 0;
 
-airtomic_ai::AirtomicRuleEngine *getEngineForNode(const char *nodeId) {
+NodeAiSlot *getSlotForNode(const char *nodeId) {
   for (auto &slot : aiSlots) {
     if (slot.used && std::strncmp(slot.nodeId, nodeId, NODE_ID_LEN) == 0) {
-      return &slot.engine;
+      return &slot;
     }
   }
   for (auto &slot : aiSlots) {
@@ -69,10 +86,28 @@ airtomic_ai::AirtomicRuleEngine *getEngineForNode(const char *nodeId) {
       std::strncpy(slot.nodeId, nodeId, NODE_ID_LEN - 1);
       slot.nodeId[NODE_ID_LEN - 1] = '\0';
       slot.engine.reset();
-      return &slot.engine;
+      return &slot;
     }
   }
   return nullptr;
+}
+
+// Queues a Discord alert unless the same kind fired for this node recently.
+// Non-blocking: the HTTPS request happens in discordTask.
+void queueAlert(NodeAiSlot &slot, AlertKind kind, float doorBaselineCm, uint32_t now) {
+  if (alertQueue == nullptr) return;
+  if (slot.alerted[kind] && now - slot.lastAlertMs[kind] < kAlertCooldownMs) return;
+
+  AlertMsg alert = {};
+  std::strncpy(alert.nodeId, slot.nodeId, NODE_ID_LEN - 1);
+  alert.kind = kind;
+  alert.doorBaselineCm = doorBaselineCm;
+  if (xQueueSend(alertQueue, &alert, 0) != pdPASS) {
+    Serial.println("Discord alert queue full; alert dropped");
+    return;
+  }
+  slot.alerted[kind] = true;
+  slot.lastAlertMs[kind] = now;
 }
 
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
@@ -155,7 +190,9 @@ void handlePacket(const ReceivedPacket &packet) {
            bootIdHigh, bootIdLow, ++uploadSequence);
 
   airtomic_ai::RoomDecision decision;
-  if (airtomic_ai::AirtomicRuleEngine *aiEngine = getEngineForNode(reading.node_id)) {
+  NodeAiSlot *slot = getSlotForNode(reading.node_id);
+  if (slot != nullptr) {
+    airtomic_ai::AirtomicRuleEngine *aiEngine = &slot->engine;
     airtomic_ai::SensorInput aiInput;
     aiInput.timestampMs = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
     aiInput.tempC = reading.temp;
@@ -167,6 +204,15 @@ void handlePacket(const ReceivedPacket &packet) {
     aiInput.bleScannerEnabled = false;  // Enable and pass RSSI once BLE scanner is added.
     aiInput.rssi = -127;
     decision = aiEngine->update(aiInput);
+
+    // Queue alerts before any early return below: shouldAlert fires only once
+    // per absence. doorOpenTooLong stays true while the door is open, so only
+    // alert on its rising edge.
+    if (decision.shouldAlert) queueAlert(*slot, kAlertWasting, 0.0f, now);
+    if (decision.doorOpenTooLong && !slot->doorWasOpen) {
+      queueAlert(*slot, kAlertDoorOpen, decision.doorBaselineCm, now);
+    }
+    slot->doorWasOpen = decision.doorOpenTooLong;
   }
 
   upload.ai.state = airtomic_ai::roomStateToString(decision.state);
@@ -199,8 +245,7 @@ void handlePacket(const ReceivedPacket &packet) {
                   reading.node_id, decision.doorBaselineCm);
   }
   if (decision.shouldAlert) {
-    Serial.printf("AI %s ALERT: ABSENT & wasting energy (ready for LINE/Discord)\n",
-                  reading.node_id);
+    Serial.printf("AI %s ALERT: ABSENT & wasting energy\n", reading.node_id);
   }
   if (decision.shouldTurnOffAc || decision.shouldTurnOffLight) {
     // Do not call aiEngine->notifyAutoOffTriggered() until a physical servo actuator is wired.
@@ -236,6 +281,46 @@ void uploadTask(void *) {
     }
   }
 }
+
+void formatAlert(const AlertMsg &alert, char *out, size_t size) {
+  switch (alert.kind) {
+    case kAlertWasting:
+      snprintf(out, size,
+               "⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\nกรุณาตรวจสอบและปิดเพื่อประหยัดพลังงาน",
+               alert.nodeId);
+      break;
+    case kAlertDoorOpen:
+      snprintf(out, size,
+               "🚪 **[%s] ประตูเปิดค้างนานเกินไป**\n(ระยะปกติ %.0f cm)",
+               alert.nodeId, alert.doorBaselineCm);
+      break;
+    default:
+      snprintf(out, size, "[%s] Airtomic alert", alert.nodeId);
+  }
+}
+
+void discordTask(void *) {
+  for (;;) {
+    AlertMsg alert;
+    if (xQueueReceive(alertQueue, &alert, portMAX_DELAY) != pdPASS) continue;
+
+    char content[256];
+    formatAlert(alert, content, sizeof(content));
+    for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
+      while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
+      const int status = sendDiscord(content);
+      if (status >= 200 && status < 300) {
+        Serial.printf("Discord alert sent for %s\n", alert.nodeId);
+        break;
+      }
+      Serial.printf("Discord alert failed (%d), attempt %d/%d\n",
+                    status, attempt, kDiscordMaxAttempts);
+      // 4xx other than 429 (rate limit) means a bad webhook; retrying won't help.
+      if (status >= 400 && status < 500 && status != 429) break;
+      vTaskDelay(pdMS_TO_TICKS(5000 * attempt));
+    }
+  }
+}
 }  // namespace
 
 void setup() {
@@ -260,6 +345,18 @@ void setup() {
 
   if (cloudWifiSsid()[0] != '\0') {
     WiFi.begin(cloudWifiSsid(), cloudWifiPassword());
+  }
+  // Discord alerts only need Wi-Fi, so they work even without Firebase.
+  if (discordConfigured()) {
+    alertQueue = xQueueCreate(kAlertQueueDepth, sizeof(AlertMsg));
+    if (alertQueue == nullptr ||
+        xTaskCreate(discordTask, "Discord", 8192, nullptr, 1, nullptr) != pdPASS) {
+      Serial.println("Discord task creation failed");
+      if (alertQueue != nullptr) vQueueDelete(alertQueue);
+      alertQueue = nullptr;
+    } else {
+      Serial.println("Discord alerts enabled");
+    }
   }
   if (!cloudConfigured()) {
     Serial.println("Set Wi-Fi and Firebase in include/gateway_secrets.h (running AI + Serial only)");
