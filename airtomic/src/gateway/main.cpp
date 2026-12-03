@@ -15,12 +15,18 @@
 #include "firebase_cloud.h"
 #include "local_sensors.h"
 #include "messages.h"
+#include "servo_actuator.h"
 
 namespace {
 constexpr size_t kRecentCount = 16;
 constexpr uint32_t kDuplicateWindowMs = ACK_TIMEOUT_MS * (MAX_RETRIES + 1) + 300;
 constexpr size_t kCloudQueueDepth = 32;
+constexpr size_t kRemoteCmdQueueDepth = 4;
 constexpr size_t kMaxAiNodes = 8;
+// Physical servo on this gateway acts only for this node_id (prevents simulated nodes SN02/SN03 from moving it).
+constexpr char kActuatorNodeId[] = "SN01";
+// Poll /cmd/<kActuatorNodeId> at <= 1.5s cadence (meets TC-N06 <= 2s requirement).
+constexpr uint32_t kCmdPollIntervalMs = 1500;
 // Set true during live demo to use 30s ABSENT confirmation instead of 3 minutes.
 constexpr bool kUseDemoFastAi = false;
 // ---- Discord notifications ----
@@ -74,6 +80,17 @@ struct PendingUpload {
   char historyId[26];
 };
 
+struct RemoteCmdEvent {
+  char nodeId[NODE_ID_LEN];
+  bool ac;
+  bool light;
+};
+
+struct RemoteTargetState {
+  airtomic_servo::Target target;
+  bool pendingClear = false;
+};
+
 struct RecentPacket {
   ReceivedPacket packet;
   uint32_t acceptedAt;
@@ -102,6 +119,7 @@ struct NodeAiSlot {
 QueueHandle_t radioQueue = nullptr;
 QueueHandle_t cloudQueue = nullptr;
 QueueHandle_t alertQueue = nullptr;
+QueueHandle_t remoteCmdQueue = nullptr;
 RecentPacket recent[kRecentCount] = {};
 size_t recentIndex = 0;
 NodeAiSlot aiSlots[kMaxAiNodes];
@@ -350,6 +368,87 @@ void acknowledge(const ReceivedPacket &packet) {
   if (result != ESP_OK) Serial.printf("ESP-NOW ACK failed (%d)\n", result);
 }
 
+bool tryTriggerAutoOff(bool shouldTurnOff, airtomic_servo::Target target,
+                       const char *nodeId, bool isActuatorNode) {
+  if (!shouldTurnOff || !isActuatorNode || !airtomic_servo::isServoConfigured(target)) {
+    return false;
+  }
+  return airtomic_servo::triggerServoOff(
+      target, airtomic_servo::TriggerSource::AiAutoOff, nodeId);
+}
+
+void processPendingRemoteNotifications() {
+  if (remoteCmdQueue == nullptr) return;
+  RemoteCmdEvent ev;
+  while (xQueueReceive(remoteCmdQueue, &ev, 0) == pdPASS) {
+    NodeAiSlot *slot = getSlotForNode(ev.nodeId);
+    if (slot != nullptr) {
+      const uint64_t nowAiMs = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+      slot->engine.notifyRemoteOffTriggered(ev.ac, ev.light, nowAiMs);
+    }
+  }
+}
+
+void flushPendingClear(const char *nodeId, RemoteTargetState &state) {
+  if (state.pendingClear &&
+      clearRemoteOffCommand(nodeId, airtomic_servo::targetToString(state.target))) {
+    state.pendingClear = false;
+  }
+}
+
+void processRemoteTargetState(const char *nodeId, bool requestedOff,
+                              RemoteTargetState &state, bool &outNotified) {
+  outNotified = false;
+  if (state.pendingClear || !requestedOff) return;
+
+  const char *targetName = airtomic_servo::targetToString(state.target);
+  if (!airtomic_servo::isServoConfigured(state.target)) {
+    Serial.printf("Remote CMD %s %s=OFF skipped (no servo wired); clearing cmd\n",
+                  nodeId, targetName);
+    state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    return;
+  }
+  if (airtomic_servo::isServoEmergencyStopped()) {
+    Serial.printf("Remote CMD %s %s=OFF rejected (emergency stop); clearing cmd\n",
+                  nodeId, targetName);
+    state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    return;
+  }
+
+  if (airtomic_servo::triggerServoOff(
+          state.target, airtomic_servo::TriggerSource::RemoteCmd, nodeId)) {
+    outNotified = true;
+    state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+  } else {
+    Serial.printf("Remote CMD %s %s=OFF deferred (servo busy/cooldown)\n",
+                  nodeId, targetName);
+  }
+}
+
+void handleRemoteCommands(RemoteTargetState &acState, RemoteTargetState &lightState) {
+  flushPendingClear(kActuatorNodeId, acState);
+  flushPendingClear(kActuatorNodeId, lightState);
+  if (acState.pendingClear || lightState.pendingClear) return;
+
+  RemoteOffCommand cmd;
+  if (!pollRemoteOffCommands(kActuatorNodeId, cmd)) return;
+  if (!cmd.turnOffAc && !cmd.turnOffLight) return;
+
+  bool acNotified = false;
+  bool lightNotified = false;
+  processRemoteTargetState(kActuatorNodeId, cmd.turnOffAc, acState, acNotified);
+  processRemoteTargetState(kActuatorNodeId, cmd.turnOffLight, lightState, lightNotified);
+
+  if ((acNotified || lightNotified) && remoteCmdQueue != nullptr) {
+    RemoteCmdEvent ev = {};
+    std::strncpy(ev.nodeId, kActuatorNodeId, NODE_ID_LEN - 1);
+    ev.nodeId[NODE_ID_LEN - 1] = '\0';
+    ev.ac = acNotified;
+    ev.light = lightNotified;
+    xQueueSend(remoteCmdQueue, &ev, 0);
+  }
+}
+
 void handlePacket(const ReceivedPacket &packet) {
   const NodeMsg &reading = packet.reading;
   if (reading.ver != AIRTOMIC_MSG_VER || !validNodeId(reading.node_id) ||
@@ -373,12 +472,13 @@ void handlePacket(const ReceivedPacket &packet) {
            "%08" PRIx32 "%08" PRIx32 "-%08" PRIx32,
            bootIdHigh, bootIdLow, ++uploadSequence);
 
+  const uint64_t nowAiMs = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
   airtomic_ai::RoomDecision decision;
   NodeAiSlot *slot = getSlotForNode(reading.node_id);
   if (slot != nullptr) {
     airtomic_ai::AirtomicRuleEngine *aiEngine = &slot->engine;
     airtomic_ai::SensorInput aiInput;
-    aiInput.timestampMs = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+    aiInput.timestampMs = nowAiMs;
     aiInput.tempC = reading.temp;
     aiInput.humPct = reading.hum;
     aiInput.vib = static_cast<int8_t>(reading.vib);
@@ -428,35 +528,65 @@ void handlePacket(const ReceivedPacket &packet) {
     Serial.printf("AI %s ALERT: ABSENT & wasting energy\n", reading.node_id);
   }
   if (decision.shouldTurnOffAc || decision.shouldTurnOffLight) {
-    // Do not call aiEngine->notifyAutoOffTriggered() until a physical servo actuator is wired.
-    Serial.printf("AI %s AUTO-OFF (dry-run, no servo): ac=%d light=%d\n",
-                  reading.node_id,
-                  decision.shouldTurnOffAc ? 1 : 0,
-                  decision.shouldTurnOffLight ? 1 : 0);
+    const bool isActuatorNode =
+        (std::strncmp(reading.node_id, kActuatorNodeId, NODE_ID_LEN) == 0);
+    const bool triggeredAc = tryTriggerAutoOff(
+        decision.shouldTurnOffAc, airtomic_servo::Target::Ac, reading.node_id, isActuatorNode);
+    const bool triggeredLight = tryTriggerAutoOff(
+        decision.shouldTurnOffLight, airtomic_servo::Target::Light, reading.node_id, isActuatorNode);
+
+    if ((triggeredAc || triggeredLight) && slot != nullptr) {
+      slot->engine.notifyAutoOffTriggered(triggeredAc, triggeredLight, nowAiMs);
+    }
+
+    const bool dryRunAc = decision.shouldTurnOffAc && !triggeredAc;
+    const bool dryRunLight = decision.shouldTurnOffLight && !triggeredLight;
+    if (dryRunAc || dryRunLight) {
+      Serial.printf("AI %s AUTO-OFF (dry-run/deferred): ac=%d light=%d\n",
+                    reading.node_id, dryRunAc ? 1 : 0, dryRunLight ? 1 : 0);
+    }
   }
 }
 
 void uploadTask(void *) {
+  RemoteTargetState acState{airtomic_servo::Target::Ac};
+  RemoteTargetState lightState{airtomic_servo::Target::Light};
+  uint32_t lastCmdPollMs = 0;
+  bool hasPolledOnce = false;
+
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
 
+    bool uploadFailed = false;
     PendingUpload upload;
-    if (xQueuePeek(cloudQueue, &upload, pdMS_TO_TICKS(250)) != pdPASS) continue;
-    if (publishToFirebase(upload.reading,
-                          upload.historyId,
-                          upload.local.lightRaw,
-                          upload.local.pir,
-                          upload.ai)) {
-      Serial.printf("Firebase saved %s #%lu (%s %.2f)\n",
-                    upload.reading.node_id,
-                    static_cast<unsigned long>(upload.reading.seq),
-                    upload.ai.state,
-                    upload.ai.conf);
-      xQueueReceive(cloudQueue, &upload, 0);
-    } else {
+    if (xQueuePeek(cloudQueue, &upload, pdMS_TO_TICKS(250)) == pdPASS) {
+      if (publishToFirebase(upload.reading,
+                            upload.historyId,
+                            upload.local.lightRaw,
+                            upload.local.pir,
+                            upload.ai)) {
+        Serial.printf("Firebase saved %s #%lu (%s %.2f)\n",
+                      upload.reading.node_id,
+                      static_cast<unsigned long>(upload.reading.seq),
+                      upload.ai.state,
+                      upload.ai.conf);
+        xQueueReceive(cloudQueue, &upload, 0);
+      } else {
+        uploadFailed = true;
+      }
+    }
+
+    const uint32_t now = millis();
+    if (!uploadFailed && (!hasPolledOnce || now - lastCmdPollMs >= kCmdPollIntervalMs)) {
+      hasPolledOnce = true;
+      handleRemoteCommands(acState, lightState);
+      lastCmdPollMs = millis();
+    }
+
+    if (uploadFailed) {
       vTaskDelay(pdMS_TO_TICKS(3000));
     }
   }
@@ -489,6 +619,7 @@ void discordTask(void *) {
 void setup() {
   Serial.begin(115200);
   beginLocalSensors();
+  airtomic_servo::beginServoActuators();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
@@ -498,7 +629,8 @@ void setup() {
   bootIdLow = esp_random();
   radioQueue = xQueueCreate(8, sizeof(ReceivedPacket));
   cloudQueue = xQueueCreate(kCloudQueueDepth, sizeof(PendingUpload));
-  if (radioQueue == nullptr || cloudQueue == nullptr) {
+  remoteCmdQueue = xQueueCreate(kRemoteCmdQueueDepth, sizeof(RemoteCmdEvent));
+  if (radioQueue == nullptr || cloudQueue == nullptr || remoteCmdQueue == nullptr) {
     Serial.println("Gateway queue allocation failed");
     return;
   }
@@ -547,6 +679,7 @@ void loop() {
   // Notification state lives in this task only, so no locking is needed.
   const uint32_t now = millis();
   notifyWifiChanges(now);
+  processPendingRemoteNotifications();
   static uint32_t lastSummaryMs = 0;
   if (now - lastSummaryMs >= kSummaryIntervalMs) {
     lastSummaryMs = now;

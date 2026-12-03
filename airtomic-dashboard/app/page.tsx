@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Thermometer, Droplets, Sun, Bluetooth,
   Power, AlertTriangle, CheckCircle2, Radio, LogOut
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
-import { onValue, ref, set } from 'firebase/database';
+import { limitToLast, onValue, orderByChild, query, ref, set } from 'firebase/database';
 import { auth, db } from '@/firebase';
-import { TelemetryData } from '@/interfaces';
+import { ActivityLogEntry, HistoryEntry, LogLevel, TelemetryData } from '@/interfaces';
+import LogPanel from '@/app/components/LogPanel';
+
+const HISTORY_LIMIT = 30;
+const MAX_SESSION_EVENTS = 100;
 
 export default function AirtomicDashboard() {
   const [user, setUser] = useState<User | null | undefined>(undefined); // undefined = still checking login
@@ -16,27 +20,166 @@ export default function AirtomicDashboard() {
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [historyByNode, setHistoryByNode] = useState<Record<string, HistoryEntry[]>>({});
+  const [historyLoadedByNode, setHistoryLoadedByNode] = useState<Record<string, boolean>>({});
+  const [eventsByNode, setEventsByNode] = useState<Record<string, ActivityLogEntry[]>>({});
+  const [pendingCmdByNode, setPendingCmdByNode] = useState<Record<string, { ac: boolean; light: boolean }>>({});
+
+  const logSeqRef = useRef(0);
+  const prevNodesRef = useRef<Record<string, TelemetryData>>({});
+  const prevCmdRef = useRef<{ nodeId: string; ac: boolean; light: boolean }>({
+    nodeId: '',
+    ac: false,
+    light: false,
+  });
+
+  const appendEvent = useCallback(
+    (nodeId: string, level: LogLevel, tag: string, message: string, ts = Date.now()) => {
+      const id = `${ts}-${++logSeqRef.current}`;
+      setEventsByNode((prev) => {
+        const current = prev[nodeId] ?? [];
+        const next: ActivityLogEntry[] = [
+          { id, nodeId, ts, level, tag, message },
+          ...current,
+        ].slice(0, MAX_SESSION_EVENTS);
+        return { ...prev, [nodeId]: next };
+      });
+    },
+    [],
+  );
 
   useEffect(() => onAuthStateChanged(auth, setUser), []);
 
   // Live data: the gateway writes nodes/<node_id>; onValue fires on every change.
   useEffect(() => {
     if (!user) return;
+    prevNodesRef.current = {};
     return onValue(
       ref(db, 'nodes'),
       (snap) => {
-        setNodes(snap.val() ?? {});
+        const nextNodes = (snap.val() ?? {}) as Record<string, TelemetryData>;
+        const prevNodes = prevNodesRef.current;
+
+        for (const [id, curr] of Object.entries(nextNodes)) {
+          const prev = prevNodes[id];
+          if (!prev) {
+            appendEvent(
+              id,
+              'info',
+              'SYNC',
+              `เชื่อมต่อข้อมูลล่าสุด #${curr.seq} (${curr.state ?? '-'}, AC: ${curr.ac ?? '-'}, Light: ${curr.light ?? '-'})`,
+            );
+            continue;
+          }
+          if (prev.state !== curr.state) {
+            const confText = curr.conf != null ? ` (ความมั่นใจ ${(curr.conf * 100).toFixed(0)}%)` : '';
+            appendEvent(
+              id,
+              curr.state === 'ABSENT' ? 'warn' : 'state',
+              'STATE',
+              `สถานะห้องเปลี่ยน: ${prev.state ?? '-'} → ${curr.state ?? '-'}${confText}`,
+            );
+          }
+          if (prev.ac !== curr.ac) {
+            appendEvent(
+              id,
+              curr.ac === 'OFF' ? 'ok' : 'state',
+              'AC',
+              `เครื่องปรับอากาศ (AC): ${prev.ac ?? '-'} → ${curr.ac ?? '-'}`,
+            );
+          }
+          if (prev.light !== curr.light) {
+            appendEvent(
+              id,
+              curr.light === 'OFF' ? 'ok' : 'state',
+              'LIGHT',
+              `ไฟส่องสว่าง (Light): ${prev.light ?? '-'} → ${curr.light ?? '-'}`,
+            );
+          }
+          const wasWasting = prev.state === 'ABSENT' && (prev.ac === 'ON' || prev.light === 'ON');
+          const nowWasting = curr.state === 'ABSENT' && (curr.ac === 'ON' || curr.light === 'ON');
+          if (!wasWasting && nowWasting) {
+            appendEvent(
+              id,
+              'warn',
+              'ALERT',
+              `ตรวจพบห้องว่างแต่เปิดอุปกรณ์ทิ้งไว้ (AC: ${curr.ac}, Light: ${curr.light})`,
+            );
+          }
+        }
+
+        prevNodesRef.current = nextNodes;
+        setNodes(nextNodes);
         setError('');
       },
       (err) => setError(err.message),
     );
-  }, [user]);
+  }, [user, appendEvent]);
+
+  const nodeIds = Object.keys(nodes);
+  const data = nodes[selected] ?? nodes[nodeIds[0]];
+  const activeNodeId = data?.node_id ?? '';
+
+  // Telemetry history: last N records from history/<node_id> ordered by server timestamp.
+  useEffect(() => {
+    if (!user || !activeNodeId) return;
+    const historyQuery = query(
+      ref(db, `history/${activeNodeId}`),
+      orderByChild('ts'),
+      limitToLast(HISTORY_LIMIT),
+    );
+    return onValue(
+      historyQuery,
+      (snap) => {
+        const rows: HistoryEntry[] = [];
+        snap.forEach((child) => {
+          const val = child.val() as TelemetryData | null;
+          if (val) rows.push({ id: child.key ?? `${val.seq}`, ...val });
+        });
+        rows.reverse();
+        setHistoryByNode((prev) => ({ ...prev, [activeNodeId]: rows }));
+        setHistoryLoadedByNode((prev) => ({ ...prev, [activeNodeId]: true }));
+      },
+      (err) => {
+        appendEvent(activeNodeId, 'error', 'ERR', `โหลดประวัติไม่สำเร็จ: ${err.message}`);
+        setHistoryLoadedByNode((prev) => ({ ...prev, [activeNodeId]: true }));
+      },
+    );
+  }, [user, activeNodeId, appendEvent]);
+
+  // Remote command watch: tracks cmd/<node_id> while waiting for Gateway to consume it.
+  useEffect(() => {
+    if (!user || !activeNodeId) return;
+    return onValue(
+      ref(db, `cmd/${activeNodeId}`),
+      (snap) => {
+        const val = snap.val() as { ac?: string; light?: string } | null;
+        const acPending = val?.ac === 'OFF';
+        const lightPending = val?.light === 'OFF';
+        const prev = prevCmdRef.current;
+
+        if (prev.nodeId === activeNodeId) {
+          if (prev.ac && !acPending) {
+            appendEvent(activeNodeId, 'ok', 'ACK', 'Gateway รับคำสั่งปิด AC และลบคำสั่งแล้ว');
+          }
+          if (prev.light && !lightPending) {
+            appendEvent(activeNodeId, 'ok', 'ACK', 'Gateway รับคำสั่งปิด Light และลบคำสั่งแล้ว');
+          }
+        }
+
+        prevCmdRef.current = { nodeId: activeNodeId, ac: acPending, light: lightPending };
+        setPendingCmdByNode((prevMap) => ({
+          ...prevMap,
+          [activeNodeId]: { ac: acPending, light: lightPending },
+        }));
+      },
+      (err) => appendEvent(activeNodeId, 'error', 'ERR', `อ่านสถานะคำสั่งไม่สำเร็จ: ${err.message}`),
+    );
+  }, [user, activeNodeId, appendEvent]);
 
   if (user === undefined) return <Centered>กำลังโหลด...</Centered>;
   if (!user) return <Login />;
 
-  const nodeIds = Object.keys(nodes);
-  const data = nodes[selected] ?? nodes[nodeIds[0]];
   if (!data) {
     return (
       <Centered>
@@ -53,16 +196,34 @@ export default function AirtomicDashboard() {
     );
   }
 
+  const pendingCmd = pendingCmdByNode[data.node_id] ?? { ac: false, light: false };
+  const activeHistory = historyByNode[data.node_id] ?? [];
+  const activeHistoryLoaded = historyLoadedByNode[data.node_id] ?? false;
+  const activeEvents = eventsByNode[data.node_id] ?? [];
+
   // The gateway polls cmd/<node_id>, acts on it, deletes the command, then reports the new state.
   const handleTurnOff = async (target: 'AC' | 'LIGHT') => {
+    const key = target.toLowerCase();
     setIsSending(true);
     try {
-      await set(ref(db, `cmd/${data.node_id}/${target.toLowerCase()}`), 'OFF');
+      await set(ref(db, `cmd/${data.node_id}/${key}`), 'OFF');
+      appendEvent(
+        data.node_id,
+        'cmd',
+        'CMD',
+        `ส่งคำสั่งปิด ${target === 'AC' ? 'AC' : 'Light'} → cmd/${data.node_id}/${key} = "OFF"`,
+      );
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message;
+      setError(msg);
+      appendEvent(data.node_id, 'error', 'ERR', `ส่งคำสั่งปิด ${target} ไม่สำเร็จ: ${msg}`);
     } finally {
       setIsSending(false);
     }
+  };
+
+  const handleClearEvents = () => {
+    setEventsByNode((prev) => ({ ...prev, [data.node_id]: [] }));
   };
 
   const lightText =
@@ -191,16 +352,18 @@ export default function AirtomicDashboard() {
             <div className="flex items-center justify-between bg-slate-100 p-3.5 rounded-2xl border border-slate-200 shadow-xs">
               <div>
                 <p className="font-medium text-slate-900">เครื่องปรับอากาศ (AC)</p>
-                <p className={`text-xs ${data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
-                  สถานะ: {data.ac === 'ON' ? 'เปิดอยู่ (ยืนยันจากแรงสั่น)' : 'ปิดแล้ว'}
+                <p className={`text-xs ${pendingCmd.ac ? 'text-sky-700 font-medium' : data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
+                  {pendingCmd.ac
+                    ? 'กำลังรอ Gateway รับคำสั่งปิด...'
+                    : `สถานะ: ${data.ac === 'ON' ? 'เปิดอยู่ (ยืนยันจากแรงสั่น)' : 'ปิดแล้ว'}`}
                 </p>
               </div>
               <button
                 onClick={() => handleTurnOff('AC')}
-                disabled={data.ac === 'OFF' || isSending}
+                disabled={data.ac === 'OFF' || isSending || pendingCmd.ac}
                 className="px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 transition bg-rose-600 hover:bg-rose-500 disabled:bg-slate-300 disabled:text-slate-500"
               >
-                <Power className="w-4 h-4" /> สั่งปิด
+                <Power className="w-4 h-4" /> {pendingCmd.ac ? 'รอรับคำสั่ง' : 'สั่งปิด'}
               </button>
             </div>
 
@@ -208,16 +371,18 @@ export default function AirtomicDashboard() {
             <div className="flex items-center justify-between bg-slate-100 p-3.5 rounded-xl border border-slate-200 shadow-xs">
               <div>
                 <p className="font-medium text-slate-900">ไฟส่องสว่าง (Light)</p>
-                <p className={`text-xs ${data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
-                  สถานะ: {data.light === 'ON' ? `เปิดอยู่ (${lightText})` : 'ปิดแล้ว'}
+                <p className={`text-xs ${pendingCmd.light ? 'text-sky-700 font-medium' : data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
+                  {pendingCmd.light
+                    ? 'กำลังรอ Gateway รับคำสั่งปิด...'
+                    : `สถานะ: ${data.light === 'ON' ? `เปิดอยู่ (${lightText})` : 'ปิดแล้ว'}`}
                 </p>
               </div>
               <button
                 onClick={() => handleTurnOff('LIGHT')}
-                disabled={data.light === 'OFF' || isSending}
+                disabled={data.light === 'OFF' || isSending || pendingCmd.light}
                 className="px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 transition bg-rose-600 hover:bg-rose-500 disabled:bg-slate-200 disabled:text-slate-400"
               >
-                <Power className="w-4 h-4" /> สั่งปิด
+                <Power className="w-4 h-4" /> {pendingCmd.light ? 'รอรับคำสั่ง' : 'สั่งปิด'}
               </button>
             </div>
           </div>
@@ -225,11 +390,21 @@ export default function AirtomicDashboard() {
 
         {/* Bottom Section: Environment Sensors */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <SensorCard icon={<Thermometer className="text-orange-500" />} title="อุณหภูมิหน้าแอร์" value={`${data.temp} °C`} sub="DHT22 (SN01)" />
-          <SensorCard icon={<Droplets className="text-cyan-600" />} title="ความชื้นสัมพัทธ์" value={`${data.hum} %`} sub="DHT22 (SN01)" />
-          <SensorCard icon={<Sun className="text-amber-500" />} title="ความสว่างในห้อง" value={lightText} sub={data.lux != null ? 'BH1750 (GW01)' : 'LDR (GW01)'} />
+          <SensorCard icon={<Thermometer className="text-orange-500" />} title="อุณหภูมิหน้าแอร์" value={data.temp != null ? `${data.temp} °C` : '-'} sub={`DHT (${data.node_id})`} />
+          <SensorCard icon={<Droplets className="text-cyan-600" />} title="ความชื้นสัมพัทธ์" value={data.hum != null ? `${data.hum} %` : '-'} sub={`DHT (${data.node_id})`} />
+          <SensorCard icon={<Sun className="text-amber-500" />} title="ความสว่างในห้อง" value={lightText} sub={data.lux != null ? `BH1750 (${data.gw})` : `LDR (${data.gw})`} />
           <SensorCard icon={<CheckCircle2 className="text-emerald-600" />} title="ความปลอดภัยระบบ" value="Privacy-First" sub="No Camera / Non-Invasive" />
         </div>
+
+        {/* System & Telemetry Logs */}
+        <LogPanel
+          nodeId={data.node_id}
+          events={activeEvents}
+          history={activeHistory}
+          historyLoaded={activeHistoryLoaded}
+          pendingCmd={pendingCmd}
+          onClearEvents={handleClearEvents}
+        />
 
       </div>
     </div>

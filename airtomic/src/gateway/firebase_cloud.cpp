@@ -126,6 +126,11 @@ bool writeHistory(const String &url, const String &body, const NodeMsg &reading,
   refreshAfterUnauthorized(status, response);
   return false;
 }
+bool ensureFirebaseReady() {
+  if (!cloudConfigured() || WiFi.status() != WL_CONNECTED || !networkTimeReady()) return false;
+  if ((idToken.isEmpty() || millis() - tokenAtMs >= TokenRefreshMs) && !signIn()) return false;
+  return true;
+}
 }  // namespace
 
 const char *cloudWifiSsid() { return WIFI_SSID; }
@@ -141,8 +146,7 @@ bool publishToFirebase(const NodeMsg &reading,
                        int lightRaw,
                        int pir,
                        const AiTelemetry &ai) {
-  if (!cloudConfigured() || WiFi.status() != WL_CONNECTED || !networkTimeReady()) return false;
-  if ((idToken.isEmpty() || millis() - tokenAtMs >= TokenRefreshMs) && !signIn()) return false;
+  if (!ensureFirebaseReady()) return false;
 
   JsonDocument telemetry;
   telemetry["gw"] = GatewayId;
@@ -180,6 +184,53 @@ bool publishToFirebase(const NodeMsg &reading,
   if (status == HTTP_CODE_OK) return true;
 
   Serial.printf("Firebase latest reading write failed (%d)\n", status);
+  refreshAfterUnauthorized(status, response);
+  return false;
+}
+
+bool pollRemoteOffCommands(const char *nodeId, RemoteOffCommand &outCmd) {
+  outCmd = RemoteOffCommand{};
+  if (nodeId == nullptr || nodeId[0] == '\0' || !ensureFirebaseReady()) return false;
+
+  String response;
+  const String url = databaseUrl(String("/cmd/") + nodeId);
+  const int status = httpsRequest("GET", url, "", &response);
+  if (status != HTTP_CODE_OK) {
+    Serial.printf("Firebase cmd poll failed (%d)\n", status);
+    refreshAfterUnauthorized(status, response);
+    return false;
+  }
+
+  response.trim();
+  if (response.isEmpty() || response == "null") return true;
+
+  JsonDocument doc;
+  const DeserializationError err = deserializeJson(doc, response);
+  if (err) {
+    Serial.printf("Firebase cmd JSON parse failed: %s\n", err.c_str());
+    return false;
+  }
+  if (!doc.is<JsonObject>()) return true;
+
+  const char *acVal = doc["ac"].as<const char *>();
+  const char *lightVal = doc["light"].as<const char *>();
+  outCmd.turnOffAc = (acVal != nullptr && std::strcmp(acVal, "OFF") == 0);
+  outCmd.turnOffLight = (lightVal != nullptr && std::strcmp(lightVal, "OFF") == 0);
+  return true;
+}
+
+bool clearRemoteOffCommand(const char *nodeId, const char *target) {
+  if (nodeId == nullptr || nodeId[0] == '\0' || target == nullptr || target[0] == '\0' ||
+      !ensureFirebaseReady()) {
+    return false;
+  }
+
+  String response;
+  const String url = databaseUrl(String("/cmd/") + nodeId + "/" + target);
+  const int status = httpsRequest("DELETE", url, "", &response);
+  if (status == HTTP_CODE_OK || status == HTTP_CODE_NO_CONTENT) return true;
+
+  Serial.printf("Firebase cmd delete failed (%d)\n", status);
   refreshAfterUnauthorized(status, response);
   return false;
 }

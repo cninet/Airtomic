@@ -10,6 +10,11 @@ struct AiTelemetry {
   int rssi;           // BLE RSSI dBm (-127 when BLE scanner is disabled)
 };
 
+struct RemoteOffCommand {
+  bool turnOffAc = false;
+  bool turnOffLight = false;
+};
+
 bool cloudConfigured();
 const char *cloudWifiSsid();
 const char *cloudWifiPassword();
@@ -21,3 +26,9 @@ bool publishToFirebase(const NodeMsg &reading,
                        int lightRaw,
                        int pir,
                        const AiTelemetry &ai);
+
+// Reads pending "OFF" commands under /cmd/<nodeId>. Returns false on network/auth/parse error.
+bool pollRemoteOffCommands(const char *nodeId, RemoteOffCommand &outCmd);
+
+// Deletes /cmd/<nodeId>/<target> ("ac" or "light") after the command has been accepted.
+bool clearRemoteOffCommand(const char *nodeId, const char *target);
