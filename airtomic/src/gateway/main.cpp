@@ -49,6 +49,11 @@ constexpr uint32_t kSummaryIntervalMs = 60UL * 60 * 1000;
 constexpr uint32_t kMinOfflineReportMs = 30UL * 1000;
 // Gaps between packets longer than this are not counted in summary durations.
 constexpr uint32_t kMaxStatGapMs = 60UL * 1000;
+// Standalone operation: onboard LED status & periodic Wi-Fi reconnect watchdog.
+constexpr uint8_t kStatusLedPin = 2;
+constexpr uint32_t kWifiBlinkMs = 250;
+constexpr uint32_t kPacketWinkMs = 100;
+constexpr uint32_t kWifiRetryIntervalMs = 20000;
 
 enum AlertKind : uint8_t { kAlertWasting = 0, kAlertDoorOpen = 1, kAlertKindCount };
 
@@ -127,6 +132,32 @@ bool cloudTaskStarted = false;
 uint32_t bootIdHigh = 0;
 uint32_t bootIdLow = 0;
 uint32_t uploadSequence = 0;
+uint32_t lastPacketLedWinkMs = 0;
+bool hasPacketLedWink = false;
+
+void updateStatusLed(uint32_t now) {
+  if (WiFi.status() == WL_CONNECTED) {
+    const bool winking = hasPacketLedWink && (now - lastPacketLedWinkMs < kPacketWinkMs);
+    digitalWrite(kStatusLedPin, winking ? LOW : HIGH);
+    return;
+  }
+  digitalWrite(kStatusLedPin, ((now / kWifiBlinkMs) % 2 == 0) ? HIGH : LOW);
+}
+
+void maintainWifi(uint32_t now) {
+  if (cloudWifiSsid()[0] == '\0') return;
+  static uint32_t lastRetryMs = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    lastRetryMs = now;
+    return;
+  }
+  if (now - lastRetryMs >= kWifiRetryIntervalMs) {
+    lastRetryMs = now;
+    Serial.println("Gateway retrying Wi-Fi connection...");
+    WiFi.disconnect(false, false);
+    WiFi.begin(cloudWifiSsid(), cloudWifiPassword());
+  }
+}
 
 NodeAiSlot *getSlotForNode(const char *nodeId) {
   for (auto &slot : aiSlots) {
@@ -467,7 +498,13 @@ void handlePacket(const ReceivedPacket &packet) {
 
   PendingUpload upload = {};
   upload.reading = reading;
-  upload.local = readLocalSensors();
+  // HC-SR04 is wired to this Gateway beside the door; consume its latched min distance only for the physical room node.
+  const bool isActuatorNode =
+      (std::strncmp(reading.node_id, kActuatorNodeId, NODE_ID_LEN) == 0);
+  upload.local = readLocalSensors(isActuatorNode);
+  if (isActuatorNode) {
+    upload.reading.dist = upload.local.distCm;
+  }
   snprintf(upload.historyId, sizeof(upload.historyId),
            "%08" PRIx32 "%08" PRIx32 "-%08" PRIx32,
            bootIdHigh, bootIdLow, ++uploadSequence);
@@ -479,10 +516,10 @@ void handlePacket(const ReceivedPacket &packet) {
     airtomic_ai::AirtomicRuleEngine *aiEngine = &slot->engine;
     airtomic_ai::SensorInput aiInput;
     aiInput.timestampMs = nowAiMs;
-    aiInput.tempC = reading.temp;
-    aiInput.humPct = reading.hum;
-    aiInput.vib = static_cast<int8_t>(reading.vib);
-    aiInput.distCm = reading.dist;
+    aiInput.tempC = upload.reading.temp;
+    aiInput.humPct = upload.reading.hum;
+    aiInput.vib = static_cast<int8_t>(upload.reading.vib);
+    aiInput.distCm = upload.reading.dist;
     aiInput.pir = static_cast<int8_t>(upload.local.pir);
     aiInput.lightRaw = static_cast<int16_t>(upload.local.lightRaw);
     aiInput.bleScannerEnabled = false;  // Enable and pass RSSI once BLE scanner is added.
@@ -491,8 +528,8 @@ void handlePacket(const ReceivedPacket &packet) {
 
     // Notify before any early return below, since some AI events fire only once.
     notifyAiEvents(*slot, decision, now);
-    notifyClimate(*slot, reading);
-    accumulateStats(*slot, reading, decision, now);
+    notifyClimate(*slot, upload.reading);
+    accumulateStats(*slot, upload.reading, decision, now);
   }
 
   upload.ai.state = airtomic_ai::roomStateToString(decision.state);
@@ -506,6 +543,8 @@ void handlePacket(const ReceivedPacket &packet) {
   recent[recentIndex] = {packet, now};
   recentIndex = (recentIndex + 1) % kRecentCount;
   acknowledge(packet);
+  lastPacketLedWinkMs = now;
+  hasPacketLedWink = true;
 
   Serial.printf(
       "AI %s #%lu | state=%s conf=%.2f ac=%s light=%s | LDR=%d PIR=%d dist=%.1f vib=%u%s\n",
@@ -517,8 +556,8 @@ void handlePacket(const ReceivedPacket &packet) {
       upload.ai.lightOn ? "ON" : "OFF",
       upload.local.lightRaw,
       upload.local.pir,
-      reading.dist,
-      reading.vib,
+      upload.reading.dist,
+      upload.reading.vib,
       decision.wastingEnergy ? " [WASTING]" : "");
   if (decision.doorOpenTooLong) {
     Serial.printf("AI %s ALERT: door open too long (baseline=%.1f cm)\n",
@@ -528,8 +567,6 @@ void handlePacket(const ReceivedPacket &packet) {
     Serial.printf("AI %s ALERT: ABSENT & wasting energy\n", reading.node_id);
   }
   if (decision.shouldTurnOffAc || decision.shouldTurnOffLight) {
-    const bool isActuatorNode =
-        (std::strncmp(reading.node_id, kActuatorNodeId, NODE_ID_LEN) == 0);
     const bool triggeredAc = tryTriggerAutoOff(
         decision.shouldTurnOffAc, airtomic_servo::Target::Ac, reading.node_id, isActuatorNode);
     const bool triggeredLight = tryTriggerAutoOff(
@@ -618,6 +655,8 @@ void discordTask(void *) {
 
 void setup() {
   Serial.begin(115200);
+  pinMode(kStatusLedPin, OUTPUT);
+  digitalWrite(kStatusLedPin, HIGH);
   beginLocalSensors();
   airtomic_servo::beginServoActuators();
   WiFi.mode(WIFI_STA);
@@ -678,6 +717,8 @@ void loop() {
 
   // Notification state lives in this task only, so no locking is needed.
   const uint32_t now = millis();
+  maintainWifi(now);
+  updateStatusLed(now);
   notifyWifiChanges(now);
   processPendingRemoteNotifications();
   static uint32_t lastSummaryMs = 0;
@@ -692,4 +733,5 @@ void loop() {
   } else {
     delay(1);
   }
+  pollDoorDistance();
 }

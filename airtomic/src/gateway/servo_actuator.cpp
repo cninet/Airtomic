@@ -22,10 +22,11 @@ constexpr uint32_t kPwmMaxDuty = (1UL << kPwmResolutionBits) - 1;
 constexpr size_t kServoQueueDepth = 4;
 constexpr uint32_t kAbortPollSliceMs = 50;
 
-// Hardware calibration defaults for DOIT ESP32 DevKit V1 Gateway (LDR=GPIO34, PIR=GPIO32).
+// Hardware calibration defaults for DOIT ESP32 DevKit V1 Gateway
+// (LDR=GPIO34, PIR=GPIO32, HC-SR04=GPIO27/33, AC Servo=GPIO26, Light Servo=GPIO25).
 // Set pin = -1 to disable a channel when no physical servo is wired.
 constexpr ChannelConfig kDefaultConfigs[2] = {
-    // Target::Ac — push-and-return button/remote press on GPIO 26
+    // Target::Ac — push-and-return AC remote/breaker press on GPIO 26
     {
         /*pin=*/26,
         /*restAngleDeg=*/0,
@@ -38,9 +39,9 @@ constexpr ChannelConfig kDefaultConfigs[2] = {
         /*maxActiveMs=*/1500,
         /*minGapMs=*/3000,
     },
-    // Target::Light — placeholder until a second physical servo is wired
+    // Target::Light — push-and-return wall light switch press on GPIO 25
     {
-        /*pin=*/-1,
+        /*pin=*/25,
         /*restAngleDeg=*/0,
         /*pressAngleDeg=*/90,
         /*minPulseUs=*/500,
