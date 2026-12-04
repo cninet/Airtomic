@@ -4,16 +4,25 @@
  * Purpose:
  *   - Satisfies Section II Scalability: runs 2 simulated sensor nodes (SN02, SN03)
  *     alongside 1 physical sensor node (SN01) simultaneously.
- *   - Uses the exact binary contract from airtomic/include/messages.h
- *     (NodeMsg = 26 bytes, AckMsg = 13 bytes, AIRTOMIC_MSG_VER = 1).
+ *   - Matches the exact binary contract from airtomic/include/messages.h:
+ *     NodeMsg = 26 bytes, AckMsg = 13 bytes, AIRTOMIC_MSG_VER = 1,
+ *     NODE_PERIOD_MS = 5000, ACK_TIMEOUT_MS = 200, MAX_RETRIES = 3.
  *   - Implements E4 Reliable Communication: unicast ESP-NOW, ACK wait (200 ms),
- *     up to MAX_RETRIES (3) retries with the SAME seq, and channel auto-rescan.
- *   - Supports realistic 3-state room simulation (AWAKE, SLEEPING, ABSENT) plus
- *     interactive Serial fault injection (Duplicate Packet, Packet Loss / Seq Gap,
- *     Forced Retry, Sensor NaN Fault) for QA testing.
+ *     up to MAX_RETRIES (3) retries with the SAME seq, and channel auto-rescan
+ *     + 1..13 channel sweep (mirroring airtomic/src/main.cpp).
+ *   - Generates realistic room telemetry aligned with Gateway's AI thresholds
+ *     (doorway baseline ~110 cm <= doorMaxAutoBaselineCm 160 cm, doorway crossing
+ *     drop < 55 cm on AWAKE<->ABSENT transitions) plus interactive Serial fault
+ *     injection (Duplicate seq, Forced retry, Packet loss, NaN fault).
+ *
+ * NOTE on Physical SN02 for 3/3 Scalability:
+ *   If you have a spare physical ESP32 with DHT11 + SW-420, you can flash the
+ *   production firmware (env:sensor_node) with `nodeId[] = "SN02"` in
+ *   `airtomic/include/node_config.h`, and run this sketch for `SN03` (or keep
+ *   both `SN02` + `SN03` here on 1 ESP32).
  *
  * Board:   ESP32 Dev Module / DOIT ESP32 DevKit V1 (Arduino-ESP32 core 3.x)
- * Setup:   Copy secrets.example.h -> secrets.h and fill in GATEWAY_MAC_STR and
+ * Setup:   Copy secrets.example.h -> secrets.h and set GATEWAY_MAC_STR and
  *          GATEWAY_WIFI_CHANNEL (secrets.h is git-ignored).
  * Serial:  115200 baud (send 'h' for interactive test menu).
  */
@@ -68,12 +77,15 @@ namespace {
 
 constexpr size_t kSimNodeCount = 2;
 constexpr uint32_t kScenarioCycleMs = 60000;  // Auto-rotate room state every 60 s
-constexpr uint8_t kRescanAfterMisses = 5;
+constexpr uint8_t kMinWifiChannel = 1;
+constexpr uint8_t kMaxWifiChannel = 13;
+constexpr uint8_t kRescanAfterMisses = 3;     // Mirrors airtomic/src/main.cpp
+constexpr uint32_t kSweepAckTimeoutMs = 150;
 
 enum class RoomScenario : uint8_t {
-  AWAKE = 0,     // Person present and active (AC on, door distance varies)
-  SLEEPING = 1,  // Person sleeping / sitting still (AC on, door closed steady)
-  ABSENT = 2     // Empty room with AC/light forgotten ON (cold room, steady door)
+  AWAKE = 0,     // Person active in room (AC on, periodic doorway motion)
+  SLEEPING = 1,  // Person sleeping/still (AC on, steady doorway baseline ~110 cm)
+  ABSENT = 2     // Empty room after doorway exit (AC forgotten ON, steady baseline)
 };
 
 const char *scenarioName(RoomScenario s) {
@@ -95,6 +107,7 @@ struct SimNodeState {
   RoomScenario scenario;
   bool autoCycle;
   uint32_t lastScenarioChange;
+  bool pendingDoorCrossing;  // Inject 1 doorway crossing drop (<55 cm) on exit/entry
 
   // Last transmitted message (used for E4 duplicate packet injection)
   NodeMsg lastMsg;
@@ -113,6 +126,7 @@ struct SimNodeState {
 SimNodeState simNodes[kSimNodeCount] = {};
 uint8_t gatewayMac[6] = {};
 uint8_t activeChannel = GATEWAY_WIFI_CHANNEL;
+bool espNowInitialized = false;
 
 // Active ACK handshake state (protected via atomics between Wi-Fi task callback & loop)
 std::atomic<bool> ackPending{false};
@@ -150,10 +164,13 @@ uint8_t scanChannelForSsid(const char *ssid) {
   uint8_t foundChannel = 0;
   for (int i = 0; i < n; ++i) {
     if (WiFi.SSID(i) == ssid) {
-      foundChannel = static_cast<uint8_t>(WiFi.channel(i));
-      Serial.printf("[SIM] Found \"%s\" on channel %u (RSSI %d dBm)\n",
-                    ssid, foundChannel, static_cast<int>(WiFi.RSSI(i)));
-      break;
+      const int32_t ch = WiFi.channel(i);
+      if (ch >= kMinWifiChannel && ch <= kMaxWifiChannel) {
+        foundChannel = static_cast<uint8_t>(ch);
+        Serial.printf("[SIM] Found \"%s\" on channel %u (RSSI %d dBm)\n",
+                      ssid, foundChannel, static_cast<int>(WiFi.RSSI(i)));
+        break;
+      }
     }
   }
   WiFi.scanDelete();
@@ -184,9 +201,13 @@ void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 }
 
 bool configureRadio(uint8_t channel) {
-  esp_now_deinit();
+  if (espNowInitialized) {
+    esp_now_deinit();
+    espNowInitialized = false;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, false);
+  WiFi.setSleep(false);
 
   if (channel == 0) {
     channel = scanChannelForSsid(GATEWAY_WIFI_SSID);
@@ -208,6 +229,7 @@ bool configureRadio(uint8_t channel) {
     Serial.printf("[SIM] esp_now_init failed: %s\n", esp_err_to_name(err));
     return false;
   }
+  espNowInitialized = true;
 
   esp_now_peer_info_t peer = {};
   std::memcpy(peer.peer_addr, gatewayMac, sizeof(gatewayMac));
@@ -217,18 +239,45 @@ bool configureRadio(uint8_t channel) {
   err = esp_now_add_peer(&peer);
   if (err != ESP_OK) {
     Serial.printf("[SIM] esp_now_add_peer failed: %s\n", esp_err_to_name(err));
+    esp_now_deinit();
+    espNowInitialized = false;
     return false;
   }
 
   err = esp_now_register_recv_cb(onEspNowRecv);
   if (err != ESP_OK) {
     Serial.printf("[SIM] esp_now_register_recv_cb failed: %s\n", esp_err_to_name(err));
+    esp_now_deinit();
+    espNowInitialized = false;
     return false;
   }
 
   Serial.printf("[SIM] ESP-NOW ready | Sim MAC=%s | Gateway MAC=%s | Ch=%u\n",
                 WiFi.macAddress().c_str(), GATEWAY_MAC_STR, activeChannel);
   return true;
+}
+
+bool switchRadioChannel(uint8_t channel) {
+  if (!espNowInitialized) return configureRadio(channel);
+  if (esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
+  esp_now_peer_info_t peer = {};
+  std::memcpy(peer.peer_addr, gatewayMac, sizeof(gatewayMac));
+  peer.ifidx = WIFI_IF_STA;
+  peer.channel = channel;
+  peer.encrypt = false;
+  if (esp_now_mod_peer(&peer) != ESP_OK) return false;
+  activeChannel = channel;
+  return true;
+}
+
+void setNodeScenario(SimNodeState &node, RoomScenario next, bool manualLock) {
+  if (next != node.scenario &&
+      (next == RoomScenario::ABSENT || node.scenario == RoomScenario::ABSENT)) {
+    // Entering or leaving the room triggers a doorway crossing pulse for HC-SR04 baseline detector
+    node.pendingDoorCrossing = true;
+  }
+  node.scenario = next;
+  if (manualLock) node.autoCycle = false;
 }
 
 NodeMsg buildSimulatedReading(SimNodeState &node, bool injectNan) {
@@ -246,32 +295,42 @@ NodeMsg buildSimulatedReading(SimNodeState &node, bool injectNan) {
     return msg;
   }
 
-  // Slight per-node offset so SN02 and SN03 produce distinct realistic room signatures
-  const float roomOffset = (std::strcmp(node.nodeId, "SN03") == 0) ? 0.9f : 0.0f;
+  // Per-node offsets so SN02 and SN03 have distinct room signatures.
+  // Door baseline stays ~108-116 cm (<= AirtomicRuleAI::doorMaxAutoBaselineCm = 160 cm).
+  const float roomTempOffset = (std::strcmp(node.nodeId, "SN03") == 0) ? 0.9f : 0.0f;
+  const float doorBaseline = (std::strcmp(node.nodeId, "SN03") == 0) ? 114.0f : 108.0f;
 
   switch (node.scenario) {
     case RoomScenario::AWAKE:
-      // Active occupant: AC running, mild temp, door distance fluctuates as person moves
-      msg.temp = randFloat(24.6f, 26.4f) + roomOffset;
+      msg.temp = randFloat(24.6f, 26.4f) + roomTempOffset;
       msg.hum = randFloat(52.0f, 61.0f);
       msg.vib = 1;
-      msg.dist = (random(0, 100) < 35) ? randFloat(35.0f, 115.0f) : randFloat(150.0f, 215.0f);
+      if (node.pendingDoorCrossing) {
+        msg.dist = randFloat(35.0f, 55.0f);
+        node.pendingDoorCrossing = false;
+      } else {
+        msg.dist = doorBaseline + randFloat(-2.5f, 2.5f);
+      }
       break;
 
     case RoomScenario::SLEEPING:
-      // Sleeping / sitting still: AC running, stable cooler temp, door closed steady
-      msg.temp = randFloat(23.2f, 24.8f) + roomOffset;
+      msg.temp = randFloat(23.2f, 24.8f) + roomTempOffset;
       msg.hum = randFloat(48.0f, 56.0f);
       msg.vib = 1;
-      msg.dist = randFloat(210.0f, 224.0f);
+      msg.dist = doorBaseline + randFloat(-2.0f, 2.0f);
       break;
 
     case RoomScenario::ABSENT:
-      // Empty room with AC forgotten ON: cold steady air, vibration=1, door closed steady
-      msg.temp = randFloat(21.8f, 23.4f) + roomOffset;
+      // Forgotten AC ON after person walks out the door
+      msg.temp = randFloat(21.8f, 23.4f) + roomTempOffset;
       msg.hum = randFloat(44.0f, 52.0f);
       msg.vib = 1;
-      msg.dist = randFloat(218.0f, 226.0f);
+      if (node.pendingDoorCrossing) {
+        msg.dist = randFloat(35.0f, 55.0f);
+        node.pendingDoorCrossing = false;
+      } else {
+        msg.dist = doorBaseline + randFloat(-1.8f, 1.8f);
+      }
       break;
   }
 
@@ -283,6 +342,27 @@ struct TxResult {
   uint8_t attempts;
   uint32_t rttMs;
 };
+
+bool sendOnceWaitAck(const NodeMsg &msg, uint32_t timeoutMs, uint32_t firstTxMs, TxResult &res, bool logErr) {
+  const esp_err_t sendErr = esp_now_send(
+      gatewayMac, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+  if (sendErr != ESP_OK && logErr) {
+    Serial.printf("[SIM] %s seq=%lu attempt=%u send err: %s\n",
+                  msg.node_id, static_cast<unsigned long>(msg.seq),
+                  res.attempts, esp_err_to_name(sendErr));
+  }
+
+  const uint32_t waitStart = millis();
+  while (millis() - waitStart < timeoutMs) {
+    if (ackReceived.load(std::memory_order_acquire)) {
+      res.acked = true;
+      res.rttMs = millis() - firstTxMs;
+      return true;
+    }
+    delay(1);
+  }
+  return false;
+}
 
 TxResult sendWithAckRetry(const NodeMsg &msg, uint8_t simulatedAckDrops) {
   std::strncpy(expectedAckNode, msg.node_id, NODE_ID_LEN);
@@ -296,23 +376,9 @@ TxResult sendWithAckRetry(const NodeMsg &msg, uint8_t simulatedAckDrops) {
 
   for (uint8_t attempt = 0; attempt <= MAX_RETRIES; ++attempt) {
     res.attempts = attempt + 1;
-    const esp_err_t sendErr = esp_now_send(
-        gatewayMac, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
-    if (sendErr != ESP_OK) {
-      Serial.printf("[SIM] %s seq=%lu attempt=%u send err: %s\n",
-                    msg.node_id, static_cast<unsigned long>(msg.seq),
-                    res.attempts, esp_err_to_name(sendErr));
-    }
-
-    const uint32_t waitStart = millis();
-    while (millis() - waitStart < ACK_TIMEOUT_MS) {
-      if (ackReceived.load(std::memory_order_acquire)) {
-        res.acked = true;
-        res.rttMs = millis() - firstTxMs;
-        ackPending.store(false, std::memory_order_release);
-        return res;
-      }
-      delay(1);
+    if (sendOnceWaitAck(msg, ACK_TIMEOUT_MS, firstTxMs, res, true)) {
+      ackPending.store(false, std::memory_order_release);
+      return res;
     }
   }
 
@@ -321,8 +387,49 @@ TxResult sendWithAckRetry(const NodeMsg &msg, uint8_t simulatedAckDrops) {
   return res;
 }
 
+bool recoverGatewayChannel(const NodeMsg &msg) {
+  Serial.println("[SIM] Repeated ACK misses; scanning SSID / sweeping channels 1-13...");
+  const uint8_t previousChannel = activeChannel;
+
+  uint8_t scanned = 0;
+  if (GATEWAY_WIFI_SSID[0] != '\0') {
+    if (espNowInitialized) {
+      esp_now_deinit();
+      espNowInitialized = false;
+    }
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, false);
+    scanned = scanChannelForSsid(GATEWAY_WIFI_SSID);
+  }
+
+  const uint8_t preferred = scanned != 0 ? scanned : previousChannel;
+  if (!configureRadio(preferred)) return false;
+
+  std::strncpy(expectedAckNode, msg.node_id, NODE_ID_LEN);
+  expectedAckSeq.store(msg.seq, std::memory_order_relaxed);
+  dropAcksRemaining.store(0, std::memory_order_relaxed);
+
+  for (uint8_t ch = kMinWifiChannel; ch <= kMaxWifiChannel; ++ch) {
+    if (!switchRadioChannel(ch)) continue;
+    ackReceived.store(false, std::memory_order_relaxed);
+    ackPending.store(true, std::memory_order_release);
+    TxResult probe{false, 1, 0};
+    const bool ok = sendOnceWaitAck(msg, kSweepAckTimeoutMs, millis(), probe, false);
+    ackPending.store(false, std::memory_order_release);
+    if (ok) {
+      Serial.printf("[SIM] Re-synced with Gateway on Wi-Fi channel %u\n", activeChannel);
+      return true;
+    }
+  }
+
+  switchRadioChannel(preferred);
+  Serial.printf("[SIM] Gateway not found on ch %u-%u; staying on ch %u\n",
+                kMinWifiChannel, kMaxWifiChannel, activeChannel);
+  return false;
+}
+
 void logCsvRow(const NodeMsg &msg, RoomScenario scenario, const TxResult &res, const char *faultMode) {
-  // Machine-readable CSV line for tests/metrics/analyze_metrics.py
+  // Machine-readable CSV line parsed by tests/metrics/collect_serial_log.py & analyze_metrics.py
   Serial.printf("SIM_LOG,%lu,%s,%lu,%s,%u,%u,%lu,%s,%.2f,%.2f,%u,%.2f\n",
                 static_cast<unsigned long>(millis()),
                 msg.node_id,
@@ -393,34 +500,28 @@ void handleSerialCommand() {
     const char cmd = static_cast<char>(Serial.read());
     switch (cmd) {
       case '1':
-        simNodes[0].scenario = RoomScenario::AWAKE;
-        simNodes[0].autoCycle = false;
+        setNodeScenario(simNodes[0], RoomScenario::AWAKE, true);
         Serial.println("[SIM] SN02 -> AWAKE (locked)");
         break;
       case '2':
-        simNodes[0].scenario = RoomScenario::SLEEPING;
-        simNodes[0].autoCycle = false;
+        setNodeScenario(simNodes[0], RoomScenario::SLEEPING, true);
         Serial.println("[SIM] SN02 -> SLEEPING (locked)");
         break;
       case '3':
-        simNodes[0].scenario = RoomScenario::ABSENT;
-        simNodes[0].autoCycle = false;
-        Serial.println("[SIM] SN02 -> ABSENT (locked)");
+        setNodeScenario(simNodes[0], RoomScenario::ABSENT, true);
+        Serial.println("[SIM] SN02 -> ABSENT (locked, doorway exit injected)");
         break;
       case 'a':
-        simNodes[1].scenario = RoomScenario::AWAKE;
-        simNodes[1].autoCycle = false;
+        setNodeScenario(simNodes[1], RoomScenario::AWAKE, true);
         Serial.println("[SIM] SN03 -> AWAKE (locked)");
         break;
       case 's':
-        simNodes[1].scenario = RoomScenario::SLEEPING;
-        simNodes[1].autoCycle = false;
+        setNodeScenario(simNodes[1], RoomScenario::SLEEPING, true);
         Serial.println("[SIM] SN03 -> SLEEPING (locked)");
         break;
       case 'e':
-        simNodes[1].scenario = RoomScenario::ABSENT;
-        simNodes[1].autoCycle = false;
-        Serial.println("[SIM] SN03 -> ABSENT (locked)");
+        setNodeScenario(simNodes[1], RoomScenario::ABSENT, true);
+        Serial.println("[SIM] SN03 -> ABSENT (locked, doorway exit injected)");
         break;
       case 'c':
         simNodes[0].autoCycle = true;
@@ -463,7 +564,8 @@ void handleSerialCommand() {
 void processNode(SimNodeState &node, uint32_t now) {
   if (node.autoCycle && (now - node.lastScenarioChange >= kScenarioCycleMs)) {
     node.lastScenarioChange = now;
-    node.scenario = static_cast<RoomScenario>((static_cast<uint8_t>(node.scenario) + 1) % 3);
+    const auto next = static_cast<RoomScenario>((static_cast<uint8_t>(node.scenario) + 1) % 3);
+    setNodeScenario(node, next, false);
     Serial.printf("[SIM] %s auto-switched scenario -> %s\n", node.nodeId, scenarioName(node.scenario));
   }
 
@@ -489,7 +591,7 @@ void processNode(SimNodeState &node, uint32_t now) {
   const uint8_t ackDrops = forceRetryCountNext;
   forceRetryCountNext = 0;
 
-  const TxResult res = sendWithAckRetry(msg, ackDrops);
+  TxResult res = sendWithAckRetry(msg, ackDrops);
   node.lastMsg = msg;
   node.hasLastMsg = true;
   node.totalTxAttempts += res.attempts;
@@ -502,11 +604,12 @@ void processNode(SimNodeState &node, uint32_t now) {
     node.consecutiveMisses = 0;
   } else {
     node.consecutiveMisses++;
-    if (node.consecutiveMisses >= kRescanAfterMisses && GATEWAY_WIFI_CHANNEL == 0) {
-      Serial.printf("[SIM] %s missed %u ACKs in a row -> rescanning Wi-Fi channel\n",
-                    node.nodeId, node.consecutiveMisses);
+    if (node.consecutiveMisses >= kRescanAfterMisses) {
       node.consecutiveMisses = 0;
-      configureRadio(0);
+      if (recoverGatewayChannel(msg)) {
+        res.acked = true;
+        node.ackedReadings++;
+      }
     }
   }
 

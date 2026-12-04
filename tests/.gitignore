@@ -11,7 +11,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Raw private exports (keep sample outputs or commit deliberately as needed)
+# Raw private exports & mock validation outputs
 metrics/data/*.private.json
 metrics/data/*.private.csv
+metrics/data/mock/
+metrics/output_mock/
 .DS_Store

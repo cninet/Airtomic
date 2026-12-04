@@ -1,1 +1,8 @@
 secrets.h
+.env
+.venv/
+.DS_Store
+
+# Exclude large synthetic mock datasets & mock validation plots from Git
+tests/metrics/data/mock/
+tests/metrics/output_mock/
