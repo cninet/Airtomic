@@ -530,59 +530,61 @@ export default function LogPanel({
   const remainingCount = Math.max(0, activeListLength - visibleCount);
 
   return (
-    <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4">
+    <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs space-y-3.5 sm:space-y-4">
       {/* Header Row */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="p-2 bg-green-100 text-green-700 rounded-lg">
-            <ScrollText className="w-4 h-4" />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2 flex-wrap">
-              <span>System &amp; Telemetry Logs</span>
-              <span className="text-xs font-mono font-normal px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
-                {nodeId}
-              </span>
-              {mode === 'live' ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200">
-                  <Radio className="w-3 h-3 animate-pulse" />
-                  Live
+        <div className="space-y-2 min-w-0">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="p-2 bg-green-100 text-green-700 rounded-lg shrink-0 mt-0.5">
+              <ScrollText className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-slate-900 flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                <span>System &amp; Telemetry Logs</span>
+                <span className="text-xs font-mono font-normal px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                  {nodeId}
                 </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 border border-sky-200">
-                  <CalendarRange className="w-3 h-3" />
-                  ช่วงเวลา
-                </span>
-              )}
-            </h2>
-            <p className="text-xs text-slate-500">
-              {mode === 'live'
-                ? `แสดงข้อมูลล่าสุดแบบ Real-time จาก Firebase (${history.length} รายการล่าสุด)`
-                : rangeState.queried
-                  ? `ช่วง ${formatDateTime(rangeState.startMs)} – ${formatDateTime(rangeState.endMs)} (พบ ${currentHistory.length.toLocaleString()} รายการ)`
-                  : 'เลือกช่วงเวลาเริ่มต้น–สิ้นสุดเพื่อดูประวัติย้อนหลัง'}
-            </p>
+                {mode === 'live' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200">
+                    <Radio className="w-3 h-3 animate-pulse" />
+                    Live
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 border border-sky-200">
+                    <CalendarRange className="w-3 h-3" />
+                    ช่วงเวลา
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 leading-snug">
+                {mode === 'live'
+                  ? `แสดงข้อมูลล่าสุดแบบ Real-time จาก Firebase (${history.length} รายการล่าสุด)`
+                  : rangeState.queried
+                    ? `ช่วง ${formatDateTime(rangeState.startMs)} – ${formatDateTime(rangeState.endMs)} (พบ ${currentHistory.length.toLocaleString()} รายการ)`
+                    : 'เลือกช่วงเวลาเริ่มต้น–สิ้นสุดเพื่อดูประวัติย้อนหลัง'}
+              </p>
+            </div>
           </div>
           {activePendingLabels.length > 0 && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 border border-amber-200 animate-pulse">
-              <Clock className="w-3.5 h-3.5" />
-              รอ Gateway รับคำสั่ง: {activePendingLabels.join(', ')}
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>รอ Gateway รับคำสั่ง: {activePendingLabels.join(', ')}</span>
             </span>
           )}
         </div>
 
         {/* Mode Switch + Actions */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-medium">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-wrap">
+          <div className="grid grid-cols-2 sm:inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-medium w-full sm:w-auto">
             <button
               type="button"
               onClick={handleSwitchToLive}
-              className={`px-3 py-1.5 rounded-md transition inline-flex items-center gap-1 ${
+              className={`px-3 py-2 sm:py-1.5 rounded-md transition inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 mode === 'live' ? 'bg-green-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Radio className="w-3.5 h-3.5" />
-              ล่าสุด (Live)
+              <Radio className="w-3.5 h-3.5 shrink-0" />
+              <span>ล่าสุด (Live)</span>
             </button>
             <button
               type="button"
@@ -590,48 +592,50 @@ export default function LogPanel({
                 setMode('range');
                 setVisibleCount(PAGE_SIZE);
               }}
-              className={`px-3 py-1.5 rounded-md transition inline-flex items-center gap-1 ${
+              className={`px-3 py-2 sm:py-1.5 rounded-md transition inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 mode === 'range' ? 'bg-green-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <CalendarRange className="w-3.5 h-3.5" />
-              เลือกช่วงเวลา
+              <CalendarRange className="w-3.5 h-3.5 shrink-0" />
+              <span>เลือกช่วงเวลา</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={filteredHistory.length === 0 || isRangeLoading}
-            title="ดาวน์โหลดประวัติเซนเซอร์เป็นไฟล์ CSV"
-            className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 hover:text-green-700 bg-slate-100 hover:bg-green-50 border border-slate-200 transition inline-flex items-center gap-1 disabled:opacity-40 disabled:pointer-events-none"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Export CSV ({filteredHistory.length.toLocaleString()})
-          </button>
-
-          {mode === 'live' && events.length > 0 && tab !== 'history' && (
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
-              onClick={onClearEvents}
-              title="ล้างเหตุการณ์ในเซสชันนี้"
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 border border-slate-200 transition inline-flex items-center gap-1"
+              onClick={handleExportCsv}
+              disabled={filteredHistory.length === 0 || isRangeLoading}
+              title="ดาวน์โหลดประวัติเซนเซอร์เป็นไฟล์ CSV"
+              className="flex-1 sm:flex-initial justify-center px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium text-slate-700 hover:text-green-700 bg-slate-100 hover:bg-green-50 border border-slate-200 transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              ล้างเหตุการณ์
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>Export CSV ({filteredHistory.length.toLocaleString()})</span>
             </button>
-          )}
+
+            {mode === 'live' && events.length > 0 && tab !== 'history' && (
+              <button
+                type="button"
+                onClick={onClearEvents}
+                title="ล้างเหตุการณ์ในเซสชันนี้"
+                className="flex-1 sm:flex-initial justify-center px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 border border-slate-200 transition inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>ล้างเหตุการณ์</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Time Range Selector Bar */}
+      {/* Time Range Selector Bar (collapsible in live mode on mobile to save vertical space) */}
       <form
         onSubmit={handleRangeSubmit}
-        className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5"
+        className={`${mode === 'range' ? 'block' : 'hidden md:block'} bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-3.5 space-y-2.5`}
       >
         <div className="flex flex-col xl:flex-row xl:items-end gap-3 justify-between">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1">
-            <label className="block space-y-1">
+            <label className="block space-y-1 min-w-0">
               <span className="text-[11px] font-medium text-slate-600">ตั้งแต่เวลา</span>
               <input
                 type="datetime-local"
@@ -640,10 +644,10 @@ export default function LogPanel({
                   setStartInput(e.target.value);
                   setFormError('');
                 }}
-                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+                className="w-full min-w-0 max-w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
               />
             </label>
-            <label className="block space-y-1">
+            <label className="block space-y-1 min-w-0">
               <span className="text-[11px] font-medium text-slate-600">ถึงเวลา</span>
               <input
                 type="datetime-local"
@@ -652,16 +656,16 @@ export default function LogPanel({
                   setEndInput(e.target.value);
                   setFormError('');
                 }}
-                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+                className="w-full min-w-0 max-w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
               />
             </label>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-2 flex-wrap">
             <button
               type="submit"
               disabled={isRangeLoading}
-              className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-green-600 hover:bg-green-500 text-white transition inline-flex items-center gap-1.5 disabled:opacity-60"
+              className="w-full sm:w-auto justify-center px-3.5 py-2.5 sm:py-1.5 rounded-lg text-sm sm:text-xs font-medium bg-green-600 hover:bg-green-500 text-white transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               {isRangeLoading ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -671,7 +675,7 @@ export default function LogPanel({
               {isRangeLoading ? 'กำลังค้นหา...' : 'ค้นหาช่วงเวลา'}
             </button>
 
-            <div className="flex items-center gap-1 flex-wrap text-[11px]">
+            <div className="flex items-center gap-1.5 sm:gap-1 flex-wrap text-xs sm:text-[11px]">
               <span className="text-slate-500 mr-0.5">ด่วน:</span>
               {(
                 [
@@ -688,7 +692,7 @@ export default function LogPanel({
                   data-preset={key}
                   disabled={isRangeLoading}
                   onClick={handleQuickPresetClick}
-                  className="px-2 py-1 rounded-md bg-white hover:bg-green-50 text-slate-700 hover:text-green-700 border border-slate-200 transition disabled:opacity-50"
+                  className="px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-md bg-white hover:bg-green-50 text-slate-700 hover:text-green-700 border border-slate-200 transition cursor-pointer disabled:opacity-50"
                 >
                   {label}
                 </button>
@@ -698,7 +702,7 @@ export default function LogPanel({
         </div>
 
         {(formError || (mode === 'range' && rangeState.error)) && (
-          <p className="text-xs text-rose-600 font-medium">
+          <p className="text-xs text-rose-600 font-medium break-words">
             {formError || `โหลดข้อมูลช่วงเวลาไม่สำเร็จ: ${rangeState.error}`}
           </p>
         )}
@@ -731,18 +735,18 @@ export default function LogPanel({
 
       {/* Tabs & Filters */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-        <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-medium self-start">
+        <div className="grid grid-cols-3 md:inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-medium w-full md:w-auto">
           <button
             type="button"
             onClick={() => {
               setTab('all');
               setVisibleCount(PAGE_SIZE);
             }}
-            className={`px-3 py-1.5 rounded-md transition ${
+            className={`px-2 md:px-3 py-2 md:py-1.5 rounded-md transition inline-flex items-center justify-center gap-1 cursor-pointer min-w-0 ${
               tab === 'all' ? 'bg-green-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            ทั้งหมด ({unifiedRows.length.toLocaleString()})
+            <span className="truncate">ทั้งหมด ({unifiedRows.length.toLocaleString()})</span>
           </button>
           <button
             type="button"
@@ -750,12 +754,14 @@ export default function LogPanel({
               setTab('events');
               setVisibleCount(PAGE_SIZE);
             }}
-            className={`px-3 py-1.5 rounded-md transition inline-flex items-center gap-1 ${
+            className={`px-2 md:px-3 py-2 md:py-1.5 rounded-md transition inline-flex items-center justify-center gap-1 cursor-pointer min-w-0 ${
               tab === 'events' ? 'bg-green-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Activity className="w-3.5 h-3.5" />
-            เหตุการณ์ &amp; คำสั่ง ({filteredEvents.length.toLocaleString()})
+            <Activity className="w-3.5 h-3.5 shrink-0 hidden sm:inline" />
+            <span className="truncate">
+              เหตุการณ์<span className="hidden sm:inline"> &amp; คำสั่ง</span> ({filteredEvents.length.toLocaleString()})
+            </span>
           </button>
           <button
             type="button"
@@ -763,16 +769,18 @@ export default function LogPanel({
               setTab('history');
               setVisibleCount(PAGE_SIZE);
             }}
-            className={`px-3 py-1.5 rounded-md transition inline-flex items-center gap-1 ${
+            className={`px-2 md:px-3 py-2 md:py-1.5 rounded-md transition inline-flex items-center justify-center gap-1 cursor-pointer min-w-0 ${
               tab === 'history' ? 'bg-green-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <History className="w-3.5 h-3.5" />
-            ประวัติเซนเซอร์ ({filteredHistory.length.toLocaleString()})
+            <History className="w-3.5 h-3.5 shrink-0 hidden sm:inline" />
+            <span className="truncate">
+              ประวัติ<span className="hidden sm:inline">เซนเซอร์</span> ({filteredHistory.length.toLocaleString()})
+            </span>
           </button>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full md:w-auto">
           <select
             aria-label="กรองตามสถานะ"
             value={stateFilter}
@@ -780,7 +788,7 @@ export default function LogPanel({
               setStateFilter(e.target.value as StateFilter);
               setVisibleCount(PAGE_SIZE);
             }}
-            className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+            className="w-full sm:w-auto bg-white border border-slate-300 rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
           >
             <option value="ALL">ทุกสถานะ</option>
             <option value="AWAKE">AWAKE</option>
@@ -789,8 +797,8 @@ export default function LogPanel({
             <option value="WASTING">ห้องว่าง + เปิดอุปกรณ์ทิ้งไว้</option>
           </select>
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="relative w-full sm:w-56">
+            <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchText}
@@ -799,7 +807,7 @@ export default function LogPanel({
                 setVisibleCount(PAGE_SIZE);
               }}
               placeholder="ค้นหา #seq, แท็ก, ข้อความ..."
-              className="w-48 sm:w-56 bg-white border border-slate-300 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+              className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
             />
           </div>
         </div>
@@ -807,81 +815,161 @@ export default function LogPanel({
 
       {/* Log Content */}
       {tab === 'history' ? (
-        <div className="overflow-x-auto max-h-96 overflow-y-auto rounded-xl border border-slate-200">
-          <table className="w-full text-xs text-left border-collapse">
-            <thead className="bg-slate-100 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
-              <tr>
-                <th className="py-2.5 px-3 font-semibold">วัน-เวลา</th>
-                <th className="py-2.5 px-3 font-semibold">#SEQ</th>
-                <th className="py-2.5 px-3 font-semibold">สถานะ AI</th>
-                <th className="py-2.5 px-3 font-semibold">AC</th>
-                <th className="py-2.5 px-3 font-semibold">Light</th>
-                <th className="py-2.5 px-3 font-semibold">Temp</th>
-                <th className="py-2.5 px-3 font-semibold">Hum</th>
-                <th className="py-2.5 px-3 font-semibold">PIR</th>
-                <th className="py-2.5 px-3 font-semibold">Dist</th>
-                <th className="py-2.5 px-3 font-semibold">Vib</th>
-                <th className="py-2.5 px-3 font-semibold">แสง</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-mono">
-              {!isCurrentHistoryReady ? (
-                <tr>
-                  <td colSpan={11} className="py-8 text-center text-slate-400 font-sans">
-                    {mode === 'range' && !rangeState.queried
-                      ? 'เลือกวัน-เวลาแล้วกด "ค้นหาช่วงเวลา" หรือกดปุ่มด่วนด้านบน'
-                      : 'กำลังโหลดประวัติจาก Firebase...'}
-                  </td>
-                </tr>
-              ) : visibleHistory.length === 0 ? (
-                <tr>
-                  <td colSpan={11} className="py-8 text-center text-slate-400 font-sans">
-                    {mode === 'range'
-                      ? `ไม่พบข้อมูลของ ${nodeId} ในช่วงเวลาที่เลือก`
-                      : `ยังไม่มีประวัติข้อมูลสำหรับ ${nodeId}`}
-                  </td>
-                </tr>
-              ) : (
-                visibleHistory.map((h) => (
-                  <tr key={h.id} className="hover:bg-slate-50">
-                    <td
-                      className="py-2 px-3 text-slate-600 whitespace-nowrap"
-                      title={formatFullDateTime(h.ts)}
-                    >
-                      {formatDateTime(h.ts)}
-                    </td>
-                    <td className="py-2 px-3 text-slate-700">#{h.seq}</td>
-                    <td className="py-2 px-3 whitespace-nowrap">
-                      <span className={`px-2 py-0.5 rounded-full font-sans font-medium ${stateBadgeClass(h.state)}`}>
+        <>
+          {/* Mobile Card List (< md) */}
+          <div className="md:hidden max-h-[28rem] overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-200 bg-white">
+            {!isCurrentHistoryReady ? (
+              <p className="py-8 px-4 text-center text-xs text-slate-400">
+                {mode === 'range' && !rangeState.queried
+                  ? 'เลือกวัน-เวลาแล้วกด "ค้นหาช่วงเวลา" หรือกดปุ่มด่วนด้านบน'
+                  : 'กำลังโหลดประวัติจาก Firebase...'}
+              </p>
+            ) : visibleHistory.length === 0 ? (
+              <p className="py-8 px-4 text-center text-xs text-slate-400">
+                {mode === 'range'
+                  ? `ไม่พบข้อมูลของ ${nodeId} ในช่วงเวลาที่เลือก`
+                  : `ยังไม่มีประวัติข้อมูลสำหรับ ${nodeId}`}
+              </p>
+            ) : (
+              visibleHistory.map((h) => (
+                <div
+                  key={h.id}
+                  className={`p-3 space-y-2 ${isWastingRecord(h) ? 'bg-rose-50/50' : ''}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${stateBadgeClass(h.state)}`}>
                         {h.state ?? '-'} {h.conf != null ? `${(h.conf * 100).toFixed(0)}%` : ''}
                       </span>
+                      <span className="text-[11px] font-mono text-slate-500">#{h.seq}</span>
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500 shrink-0" title={formatFullDateTime(h.ts)}>
+                      {formatDateTime(h.ts)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-semibold border ${
+                          h.ac === 'ON'
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : 'bg-slate-50 text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        AC: {h.ac ?? '-'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-semibold border ${
+                          h.light === 'ON'
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : 'bg-slate-50 text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        Light: {h.light ?? '-'}
+                      </span>
+                    </div>
+                    <span className="font-mono text-slate-700">
+                      {h.temp != null ? `${h.temp.toFixed(1)}°C` : '-'} · {h.hum != null ? `${h.hum.toFixed(0)}%` : '-'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 bg-slate-50 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-600">
+                    <span>
+                      PIR: <strong className="text-slate-800">{h.pir == null ? '-' : h.pir < 0 ? 'warmup' : h.pir}</strong>
+                    </span>
+                    <span>
+                      Dist: <strong className="text-slate-800">{h.dist != null && h.dist >= 0 ? `${h.dist.toFixed(1)} cm` : '-'}</strong>
+                    </span>
+                    <span>
+                      Vib: <strong className="text-slate-800">{h.vib ?? '-'}</strong>
+                    </span>
+                    <span className="truncate">
+                      แสง: <strong className="text-slate-800">{formatLightShort(h)}</strong>
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop / Tablet Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto max-h-96 overflow-y-auto rounded-xl border border-slate-200">
+            <table className="w-full text-xs text-left border-collapse">
+              <thead className="bg-slate-100 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
+                <tr>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">วัน-เวลา</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">#SEQ</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">สถานะ AI</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">AC</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Light</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Temp</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Hum</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">PIR</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Dist</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Vib</th>
+                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">แสง</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono">
+                {!isCurrentHistoryReady ? (
+                  <tr>
+                    <td colSpan={11} className="py-8 text-center text-slate-400 font-sans">
+                      {mode === 'range' && !rangeState.queried
+                        ? 'เลือกวัน-เวลาแล้วกด "ค้นหาช่วงเวลา" หรือกดปุ่มด่วนด้านบน'
+                        : 'กำลังโหลดประวัติจาก Firebase...'}
                     </td>
-                    <td className={`py-2 px-3 font-semibold ${h.ac === 'ON' ? 'text-amber-600' : 'text-slate-400'}`}>
-                      {h.ac ?? '-'}
-                    </td>
-                    <td className={`py-2 px-3 font-semibold ${h.light === 'ON' ? 'text-amber-600' : 'text-slate-400'}`}>
-                      {h.light ?? '-'}
-                    </td>
-                    <td className="py-2 px-3 text-slate-700">{h.temp != null ? `${h.temp.toFixed(1)}°C` : '-'}</td>
-                    <td className="py-2 px-3 text-slate-700">{h.hum != null ? `${h.hum.toFixed(0)}%` : '-'}</td>
-                    <td className="py-2 px-3 text-slate-700">
-                      {h.pir == null ? '-' : h.pir < 0 ? 'warmup' : h.pir}
-                    </td>
-                    <td className="py-2 px-3 text-slate-700">
-                      {h.dist != null && h.dist >= 0 ? `${h.dist.toFixed(1)} cm` : '-'}
-                    </td>
-                    <td className="py-2 px-3 text-slate-700">{h.vib ?? '-'}</td>
-                    <td className="py-2 px-3 text-slate-700 whitespace-nowrap">{formatLightShort(h)}</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ) : visibleHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-8 text-center text-slate-400 font-sans">
+                      {mode === 'range'
+                        ? `ไม่พบข้อมูลของ ${nodeId} ในช่วงเวลาที่เลือก`
+                        : `ยังไม่มีประวัติข้อมูลสำหรับ ${nodeId}`}
+                    </td>
+                  </tr>
+                ) : (
+                  visibleHistory.map((h) => (
+                    <tr key={h.id} className="hover:bg-slate-50">
+                      <td
+                        className="py-2 px-3 text-slate-600 whitespace-nowrap"
+                        title={formatFullDateTime(h.ts)}
+                      >
+                        {formatDateTime(h.ts)}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">#{h.seq}</td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded-full font-sans font-medium ${stateBadgeClass(h.state)}`}>
+                          {h.state ?? '-'} {h.conf != null ? `${(h.conf * 100).toFixed(0)}%` : ''}
+                        </span>
+                      </td>
+                      <td className={`py-2 px-3 font-semibold whitespace-nowrap ${h.ac === 'ON' ? 'text-amber-600' : 'text-slate-400'}`}>
+                        {h.ac ?? '-'}
+                      </td>
+                      <td className={`py-2 px-3 font-semibold whitespace-nowrap ${h.light === 'ON' ? 'text-amber-600' : 'text-slate-400'}`}>
+                        {h.light ?? '-'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">{h.temp != null ? `${h.temp.toFixed(1)}°C` : '-'}</td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">{h.hum != null ? `${h.hum.toFixed(0)}%` : '-'}</td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                        {h.pir == null ? '-' : h.pir < 0 ? 'warmup' : h.pir}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                        {h.dist != null && h.dist >= 0 ? `${h.dist.toFixed(1)} cm` : '-'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">{h.vib ?? '-'}</td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">{formatLightShort(h)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
       ) : (
-        <div className="bg-slate-900 text-slate-100 rounded-xl p-3.5 max-h-96 overflow-y-auto font-mono text-xs space-y-1.5">
+        <div className="bg-slate-900 text-slate-100 rounded-xl p-2.5 sm:p-3.5 max-h-[28rem] sm:max-h-96 overflow-y-auto font-mono text-xs divide-y divide-slate-800/70 sm:divide-y-0 sm:space-y-1.5">
           {visibleConsoleRows.length === 0 ? (
-            <p className="text-slate-400 py-6 text-center font-sans">
+            <p className="text-slate-400 py-6 px-2 text-center font-sans">
               {!isCurrentHistoryReady
                 ? mode === 'range' && !rangeState.queried
                   ? 'เลือกวัน-เวลาแล้วกด "ค้นหาช่วงเวลา" หรือกดปุ่มด่วนด้านบน'
@@ -896,17 +984,19 @@ export default function LogPanel({
             visibleConsoleRows.map((row) => (
               <div
                 key={row.id}
-                className="flex items-start gap-2.5 py-1 px-2 rounded hover:bg-slate-800/80 transition"
+                className="flex flex-col sm:flex-row sm:items-start gap-1 sm:gap-2.5 py-2 sm:py-1 px-2 rounded hover:bg-slate-800/80 transition"
               >
-                <span className="text-slate-400 shrink-0" title={formatFullDateTime(row.ts)}>
-                  {formatDateTime(row.ts)}
-                </span>
-                <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 ${LEVEL_STYLES[row.level]}`}
-                >
-                  {row.tag}
-                </span>
-                <span className="text-slate-100 break-all">{row.message}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] sm:text-xs text-slate-400" title={formatFullDateTime(row.ts)}>
+                    {formatDateTime(row.ts)}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 ${LEVEL_STYLES[row.level]}`}
+                  >
+                    {row.tag}
+                  </span>
+                </div>
+                <span className="text-slate-100 leading-relaxed sm:leading-normal break-words [overflow-wrap:anywhere]">{row.message}</span>
               </div>
             ))
           )}
@@ -915,17 +1005,17 @@ export default function LogPanel({
 
       {/* Pagination Footer */}
       {activeListLength > 0 && (
-        <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-slate-500">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-slate-500">
           <span>
             กำลังแสดง <strong className="text-slate-700">{Math.min(visibleCount, activeListLength).toLocaleString()}</strong> จาก{' '}
             <strong className="text-slate-700">{activeListLength.toLocaleString()}</strong> รายการ
           </span>
           {remainingCount > 0 && (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium border border-slate-200 transition"
+                className="flex-1 sm:flex-initial px-3 py-2 sm:py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium border border-slate-200 transition cursor-pointer"
               >
                 แสดงเพิ่ม +{Math.min(PAGE_SIZE, remainingCount)}
               </button>
@@ -933,7 +1023,7 @@ export default function LogPanel({
                 <button
                   type="button"
                   onClick={() => setVisibleCount((prev) => prev + 500)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium border border-slate-200 transition"
+                  className="flex-1 sm:flex-initial px-3 py-2 sm:py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium border border-slate-200 transition cursor-pointer"
                 >
                   แสดงเพิ่ม +{Math.min(500, remainingCount)}
                 </button>

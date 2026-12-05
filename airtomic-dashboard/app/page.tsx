@@ -249,10 +249,18 @@ export default function AirtomicDashboard() {
     return (
       <Centered>
         {error ? (
-          <div className="text-center space-y-2">
-            <p className="text-rose-600 font-medium">อ่านข้อมูลไม่ได้: {error}</p>
-            <p className="text-sm">ถ้าเป็น permission denied: เพิ่ม <code>operators/{user.uid}</code> = <code>true</code> ใน Firebase</p>
-            <button onClick={() => signOut(auth)} className="text-sm underline">ออกจากระบบ</button>
+          <div className="text-center space-y-3 max-w-md w-full bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
+            <p className="text-rose-600 font-medium break-words">อ่านข้อมูลไม่ได้: {error}</p>
+            <p className="text-sm text-slate-600 break-words">
+              ถ้าเป็น permission denied: เพิ่ม <code className="break-all bg-slate-100 px-1 py-0.5 rounded">operators/{user.uid}</code> = <code className="bg-slate-100 px-1 py-0.5 rounded">true</code> ใน Firebase
+            </p>
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="inline-flex items-center justify-center px-4 py-2 rounded-lg text-sm font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
+            >
+              ออกจากระบบ
+            </button>
           </div>
         ) : (
           'รอข้อมูลจาก Gateway...'
@@ -331,102 +339,123 @@ export default function AirtomicDashboard() {
   const badge = getStateBadge(data.state);
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 p-6 md:p-10">
-      <div className="max-w-6xl mx-auto space-y-6">
+    <div className="min-h-dvh bg-slate-50 text-slate-900 px-3 py-4 sm:p-6 md:p-10 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+      <div className="max-w-6xl mx-auto space-y-4 sm:space-y-6">
         
         {/* Header (พื้นหลังสีเขียว bg-green-600 คุมโทนเดียวกับการ์ด) */}
-        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-green-600 text-white p-6 rounded-2xl shadow-xs">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-white">Airtomic Dashboard</h1>
-            <p className="text-sm text-green-100">ระบบตรวจจับและป้องกันการลืมปิดไฟ-ปิดแอร์อัจฉริยะ</p>
+        <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4 bg-green-600 text-white p-4 sm:p-6 rounded-2xl shadow-xs">
+          <div className="flex items-start justify-between gap-3 min-w-0">
+            <div className="min-w-0">
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">Airtomic Dashboard</h1>
+              <p className="text-xs sm:text-sm text-green-100 mt-0.5">ระบบตรวจจับและป้องกันการลืมปิดไฟ-ปิดแอร์อัจฉริยะ</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              title="ออกจากระบบ"
+              aria-label="ออกจากระบบ"
+              className="lg:hidden shrink-0 inline-flex items-center justify-center p-2.5 rounded-xl bg-green-700/80 hover:bg-green-800 active:bg-green-800 border border-green-500 text-white transition cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
-          <div className="flex items-center gap-3 text-xs font-mono bg-green-700/80 text-white px-4 py-2 rounded-lg border border-green-500">
-            <Radio className="w-4 h-4 text-emerald-300 animate-pulse" />
-            <span>GW: {data.gw}</span>
-            <span className="text-green-400">|</span>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs font-mono bg-green-700/80 text-white px-3 py-2 sm:px-4 rounded-xl border border-green-500">
+            <span className="inline-flex items-center gap-1.5">
+              <Radio className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-300 animate-pulse shrink-0" />
+              <span>GW: {data.gw}</span>
+            </span>
+            <span className="text-green-400" aria-hidden="true">|</span>
             <span>NODE: {data.node_id}</span>
-            <span className="text-green-400">|</span>
+            <span className="text-green-400" aria-hidden="true">|</span>
             <span>SEQ: #{data.seq}</span>
-            <span className="text-green-400">|</span>
-            <span>อัปเดต {data.ts ? new Date(data.ts).toLocaleTimeString('th-TH') : '-'}</span>
-            {nodeIds.length > 1 && (
-              <select
-                aria-label="เลือก Node"
-                value={data.node_id}
-                onChange={(e) => setSelected(e.target.value)}
-                className="bg-green-800 text-white rounded px-1"
-              >
-                {nodeIds.map((id) => (
-                  <option key={id} value={id}>{id}</option>
-                ))}
-              </select>
-            )}
-            <button onClick={() => signOut(auth)} title="ออกจากระบบ" aria-label="ออกจากระบบ">
+            <span className="text-green-400 hidden sm:inline" aria-hidden="true">|</span>
+            <span className="w-full sm:w-auto pt-1.5 sm:pt-0 border-t border-green-600/70 sm:border-0 flex items-center justify-between sm:justify-start gap-2.5 text-green-100 sm:text-white">
+              <span>อัปเดต {data.ts ? new Date(data.ts).toLocaleTimeString('th-TH') : '-'}</span>
+              {nodeIds.length > 1 && (
+                <select
+                  aria-label="เลือก Node"
+                  value={data.node_id}
+                  onChange={(e) => setSelected(e.target.value)}
+                  className="bg-green-800 text-white rounded-md px-2 py-1 text-xs border border-green-500/80 min-h-8 sm:min-h-0"
+                >
+                  {nodeIds.map((id) => (
+                    <option key={id} value={id}>{id}</option>
+                  ))}
+                </select>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              title="ออกจากระบบ"
+              aria-label="ออกจากระบบ"
+              className="hidden lg:inline-flex items-center justify-center p-1 -mr-1 rounded-md hover:bg-green-800/80 transition cursor-pointer"
+            >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
         </header>
 
         {error && (
-          <div className="bg-amber-100 border border-amber-200 text-amber-800 rounded-xl p-3 text-sm">{error}</div>
+          <div className="bg-amber-100 border border-amber-200 text-amber-800 rounded-xl p-3 text-xs sm:text-sm break-words">{error}</div>
         )}
 
         {/* Alert Banner */}
         {isWastingEnergy && (
-          <div className="bg-rose-100 border border-rose-200 rounded-xl p-4 flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <AlertTriangle className="w-6 h-6 text-rose-600 shrink-0" />
-              <div>
-                <h3 className="font-semibold text-rose-900">ตรวจพบการเปิดอุปกรณ์ทิ้งไว้โดยไม่มีคนอยู่!</h3>
-                <p className="text-sm text-rose-700">AI ประเมินว่าไม่มีคนในห้อง (ความมั่นใจ {(data.conf * 100).toFixed(0)}%) กรุณาสั่งปิดอุปกรณ์</p>
+          <div className="bg-rose-100 border border-rose-200 rounded-xl p-3.5 sm:p-4 flex items-center justify-between">
+            <div className="flex items-start gap-2.5 sm:gap-3">
+              <AlertTriangle className="w-5 h-5 sm:w-6 sm:h-6 text-rose-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-semibold text-rose-900">ตรวจพบการเปิดอุปกรณ์ทิ้งไว้โดยไม่มีคนอยู่!</h3>
+                <p className="text-xs sm:text-sm text-rose-700 mt-0.5">AI ประเมินว่าไม่มีคนในห้อง (ความมั่นใจ {(data.conf * 100).toFixed(0)}%) กรุณาสั่งปิดอุปกรณ์</p>
               </div>
             </div>
           </div>
         )}
 
         {/* Top Section */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
           {/* AI Status Card */}
-          <div className="lg:col-span-2 bg-slate-100 border border-slate-200 rounded-2xl p-6 flex flex-col justify-between">
-            <div className="flex items-start justify-between">
-              <div>
+          <div className="lg:col-span-2 bg-slate-100 border border-slate-200 rounded-2xl p-4 sm:p-6 flex flex-col justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="min-w-0">
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-semibold">AI Room Classification</span>
-                <div className="mt-2 flex items-center gap-3">
-                  <span className={`px-3 py-1 rounded-full text-sm font-medium border ${badge.color}`}>
+                <div className="mt-2 flex flex-wrap items-center gap-2 sm:gap-3">
+                  <span className={`px-3 py-1 rounded-full text-xs sm:text-sm font-medium border ${badge.color}`}>
                     {badge.label}
                   </span>
-                  <span className="text-sm text-slate-600">
+                  <span className="text-xs sm:text-sm text-slate-600">
                     Confidence: <strong className="text-slate-900">{(data.conf * 100).toFixed(1)}%</strong>
                   </span>
                 </div>
               </div>
-              <div className="text-right">
-                <span className="text-xs text-slate-500 flex items-center justify-end gap-1">
+              <div className="flex items-center justify-between sm:block sm:text-right bg-white/80 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl border border-slate-200/80 sm:border-0 shrink-0">
+                <span className="text-xs text-slate-500 flex items-center sm:justify-end gap-1">
                   <Bluetooth className="w-3.5 h-3.5 text-sky-600" /> BLE RSSI
                 </span>
-                <p className="text-lg font-mono font-semibold text-sky-600">{data.rssi} dBm</p>
+                <p className="text-base sm:text-lg font-mono font-semibold text-sky-600 whitespace-nowrap">{data.rssi} dBm</p>
               </div>
             </div>
 
-            <div className="mt-6 pt-4 border-t border-slate-200 grid grid-cols-3 gap-4 text-sm">
-              <div>
-                <p className="text-slate-500">PIR Motion</p>
-                <p className="font-semibold text-slate-800 mt-0.5">{data.pir === 1 ? 'เคลื่อนไหว' : 'นิ่ง (0)'}</p>
+            <div className="mt-4 sm:mt-6 pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-4 text-sm">
+              <div className="flex items-center justify-between gap-2 sm:block bg-white/75 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl sm:rounded-none border border-slate-200/75 sm:border-0">
+                <p className="text-xs sm:text-sm text-slate-500">PIR Motion</p>
+                <p className="font-semibold text-slate-800 sm:mt-0.5 text-right sm:text-left shrink-0">{data.pir === 1 ? 'เคลื่อนไหว' : 'นิ่ง (0)'}</p>
               </div>
-              <div>
-                <p className="text-slate-500">ระยะหน้าประตู (HC-SR04)</p>
-                <p className="font-semibold text-slate-800 mt-0.5">{data.dist} cm</p>
+              <div className="flex items-center justify-between gap-2 sm:block bg-white/75 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl sm:rounded-none border border-slate-200/75 sm:border-0">
+                <p className="text-xs sm:text-sm text-slate-500">ระยะหน้าประตู (HC-SR04)</p>
+                <p className="font-semibold text-slate-800 sm:mt-0.5 text-right sm:text-left shrink-0">{data.dist} cm</p>
               </div>
-              <div>
-                <p className="text-slate-500">แรงสั่นแอร์ (SW-420)</p>
-                <p className="font-semibold text-slate-800 mt-0.5">{data.vib === 1 ? 'กำลังทำงาน (1)' : 'หยุดนิ่ง (0)'}</p>
+              <div className="flex items-center justify-between gap-2 sm:block bg-white/75 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl sm:rounded-none border border-slate-200/75 sm:border-0">
+                <p className="text-xs sm:text-sm text-slate-500">แรงสั่นแอร์ (SW-420)</p>
+                <p className="font-semibold text-slate-800 sm:mt-0.5 text-right sm:text-left shrink-0">{data.vib === 1 ? 'กำลังทำงาน (1)' : 'หยุดนิ่ง (0)'}</p>
               </div>
             </div>
           </div>
 
           {/* Servo Control Card */}
-          <div className="bg-green-600 border border-slate-200 rounded-2xl p-6 flex flex-col justify-between space-y-4">
-            <div className="flex items-center justify-between gap-2">
+          <div className="bg-green-600 border border-slate-200 rounded-2xl p-4 sm:p-6 flex flex-col justify-between space-y-3 sm:space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs uppercase tracking-wider text-slate-50 font-semibold">Servo Actuator Control</span>
               <button
                 type="button"
@@ -434,7 +463,7 @@ export default function AirtomicDashboard() {
                 aria-checked={isServoTestMode}
                 aria-label="เปิด-ปิดโหมดทดสอบ Servo"
                 onClick={() => setIsServoTestMode((prev) => !prev)}
-                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border transition cursor-pointer ${
+                className={`inline-flex items-center gap-2 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs font-medium border transition cursor-pointer ${
                   isServoTestMode
                     ? 'bg-amber-300 text-slate-950 border-amber-200 shadow-xs'
                     : 'bg-green-700/80 text-green-50 border-green-500 hover:bg-green-700'
@@ -459,7 +488,7 @@ export default function AirtomicDashboard() {
 
             {isServoTestMode && (
               <div
-                className={`rounded-xl px-3 py-2 text-xs border ${
+                className={`rounded-xl px-3 py-2 text-xs leading-relaxed border ${
                   isActuatorNode
                     ? 'bg-amber-50 text-amber-900 border-amber-200'
                     : 'bg-rose-50 text-rose-800 border-rose-200'
@@ -472,10 +501,10 @@ export default function AirtomicDashboard() {
             )}
 
             {/* กล่องควบคุมแอร์ */}
-            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-              <div>
-                <p className="font-medium text-slate-900">เครื่องปรับอากาศ (AC)</p>
-                <p className={`text-xs ${pendingCmd.ac ? 'text-sky-700 font-medium' : acCooldownSec > 0 ? 'text-amber-700 font-medium' : data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
+            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3 sm:p-3.5 rounded-xl border border-slate-200 shadow-xs">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm sm:text-base font-medium text-slate-900">เครื่องปรับอากาศ (AC)</p>
+                <p className={`text-xs mt-0.5 leading-snug ${pendingCmd.ac ? 'text-sky-700 font-medium' : acCooldownSec > 0 ? 'text-amber-700 font-medium' : data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
                   {pendingCmd.ac
                     ? (isServoTestMode ? 'กำลังรอ Gateway ทดสอบ Servo...' : 'กำลังรอ Gateway รับคำสั่งปิด...')
                     : acCooldownSec > 0
@@ -491,7 +520,7 @@ export default function AirtomicDashboard() {
                     ? !isActuatorNode || isSending || pendingCmd.ac || acCooldownSec > 0
                     : data.ac === 'OFF' || isSending || pendingCmd.ac || acCooldownSec > 0
                 }
-                className={`px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 shrink-0 transition disabled:bg-slate-300 disabled:text-slate-500 ${
+                className={`min-h-10 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center justify-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 ${
                   isServoTestMode
                     ? 'bg-amber-600 hover:bg-amber-500'
                     : 'bg-rose-600 hover:bg-rose-500'
@@ -509,10 +538,10 @@ export default function AirtomicDashboard() {
             </div>
 
             {/* กล่องควบคุมไฟ */}
-            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3.5 rounded-xl border border-slate-200 shadow-xs">
-              <div>
-                <p className="font-medium text-slate-900">ไฟส่องสว่าง (Light)</p>
-                <p className={`text-xs ${pendingCmd.light ? 'text-sky-700 font-medium' : lightCooldownSec > 0 ? 'text-amber-700 font-medium' : data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
+            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3 sm:p-3.5 rounded-xl border border-slate-200 shadow-xs">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm sm:text-base font-medium text-slate-900">ไฟส่องสว่าง (Light)</p>
+                <p className={`text-xs mt-0.5 leading-snug ${pendingCmd.light ? 'text-sky-700 font-medium' : lightCooldownSec > 0 ? 'text-amber-700 font-medium' : data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
                   {pendingCmd.light
                     ? (isServoTestMode ? 'กำลังรอ Gateway ทดสอบ Servo...' : 'กำลังรอ Gateway รับคำสั่งปิด...')
                     : lightCooldownSec > 0
@@ -528,7 +557,7 @@ export default function AirtomicDashboard() {
                     ? !isActuatorNode || isSending || pendingCmd.light || lightCooldownSec > 0
                     : data.light === 'OFF' || isSending || pendingCmd.light || lightCooldownSec > 0
                 }
-                className={`px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 shrink-0 transition disabled:bg-slate-200 disabled:text-slate-400 ${
+                className={`min-h-10 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center justify-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 ${
                   isServoTestMode
                     ? 'bg-amber-600 hover:bg-amber-500'
                     : 'bg-rose-600 hover:bg-rose-500'
@@ -548,11 +577,11 @@ export default function AirtomicDashboard() {
         </div>
 
         {/* Bottom Section: Environment Sensors */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <SensorCard icon={<Thermometer className="text-orange-500" />} title="อุณหภูมิหน้าแอร์" value={data.temp != null ? `${data.temp} °C` : '-'} sub={`DHT (${data.node_id})`} />
-          <SensorCard icon={<Droplets className="text-cyan-600" />} title="ความชื้นสัมพัทธ์" value={data.hum != null ? `${data.hum} %` : '-'} sub={`DHT (${data.node_id})`} />
-          <SensorCard icon={<Sun className="text-amber-500" />} title="ความสว่างในห้อง" value={lightText} sub={data.lux != null ? `BH1750 (${data.gw})` : `LDR (${data.gw})`} />
-          <SensorCard icon={<CheckCircle2 className="text-emerald-600" />} title="ความปลอดภัยระบบ" value="Privacy-First" sub="No Camera / Non-Invasive" />
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <SensorCard icon={<Thermometer className="w-5 h-5 sm:w-6 sm:h-6 text-orange-500" />} title="อุณหภูมิหน้าแอร์" value={data.temp != null ? `${data.temp} °C` : '-'} sub={`DHT (${data.node_id})`} />
+          <SensorCard icon={<Droplets className="w-5 h-5 sm:w-6 sm:h-6 text-cyan-600" />} title="ความชื้นสัมพัทธ์" value={data.hum != null ? `${data.hum} %` : '-'} sub={`DHT (${data.node_id})`} />
+          <SensorCard icon={<Sun className="w-5 h-5 sm:w-6 sm:h-6 text-amber-500" />} title="ความสว่างในห้อง" value={lightText} sub={data.lux != null ? `BH1750 (${data.gw})` : `LDR (${data.gw})`} />
+          <SensorCard icon={<CheckCircle2 className="w-5 h-5 sm:w-6 sm:h-6 text-emerald-600" />} title="ความปลอดภัยระบบ" value="Privacy-First" sub="No Camera / Non-Invasive" />
         </div>
 
         {/* System & Telemetry Logs */}
@@ -588,16 +617,36 @@ function Login() {
 
   return (
     <Centered>
-      <form onSubmit={submit} className="bg-white border border-slate-200 rounded-2xl p-6 w-full max-w-sm space-y-3 shadow-xs">
-        <h1 className="text-xl font-bold text-green-700">Airtomic Dashboard</h1>
-        <input type="email" required aria-label="อีเมล" placeholder="อีเมล" autoComplete="username"
-          value={email} onChange={(e) => setEmail(e.target.value)}
-          className="w-full border border-slate-300 rounded-lg px-3 py-2" />
-        <input type="password" required aria-label="รหัสผ่าน" placeholder="รหัสผ่าน" autoComplete="current-password"
-          value={password} onChange={(e) => setPassword(e.target.value)}
-          className="w-full border border-slate-300 rounded-lg px-3 py-2" />
-        {error && <p className="text-sm text-rose-600">{error}</p>}
-        <button type="submit" className="w-full bg-green-600 hover:bg-green-500 text-white rounded-lg py-2 font-medium">
+      <form onSubmit={submit} className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 w-full max-w-sm space-y-3.5 shadow-xs">
+        <div>
+          <h1 className="text-xl font-bold text-green-700">Airtomic Dashboard</h1>
+          <p className="text-xs text-slate-500 mt-0.5">เข้าสู่ระบบเพื่อดูข้อมูลและควบคุมอุปกรณ์</p>
+        </div>
+        <input
+          type="email"
+          required
+          aria-label="อีเมล"
+          placeholder="อีเมล"
+          autoComplete="username"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          className="w-full border border-slate-300 rounded-lg px-3 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+        />
+        <input
+          type="password"
+          required
+          aria-label="รหัสผ่าน"
+          placeholder="รหัสผ่าน"
+          autoComplete="current-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          className="w-full border border-slate-300 rounded-lg px-3 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-green-500/40 focus:border-green-600"
+        />
+        {error && <p className="text-sm text-rose-600 break-words">{error}</p>}
+        <button
+          type="submit"
+          className="w-full min-h-11 bg-green-600 hover:bg-green-500 active:bg-green-700 text-white rounded-lg py-2.5 text-base sm:text-sm font-medium transition cursor-pointer"
+        >
           เข้าสู่ระบบ
         </button>
       </form>
@@ -606,17 +655,17 @@ function Login() {
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
-  return <div className="min-h-screen bg-slate-50 text-slate-700 flex items-center justify-center p-6">{children}</div>;
+  return <div className="min-h-dvh bg-slate-50 text-slate-700 flex items-center justify-center p-4 sm:p-6">{children}</div>;
 }
 
 function SensorCard({ icon, title, value, sub }: { icon: React.ReactNode; title: string; value: string; sub: string }) {
   return (
-    <div className="bg-green-600 border border-slate-200 rounded-xl p-5 flex items-center gap-4">
-      <div className="p-3 bg-white rounded-lg border border-slate-200 shadow-xs">{icon}</div>
-      <div>
-        <p className="text-xs text-green-100">{title}</p>
-        <p className="text-xl font-bold text-white mt-0.5">{value}</p>
-        <p className="text-[11px] text-green-200 mt-0.5">{sub}</p>
+    <div className="bg-green-600 border border-slate-200 rounded-xl p-3.5 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center gap-2.5 sm:gap-4">
+      <div className="p-2 sm:p-3 bg-white rounded-lg border border-slate-200 shadow-xs shrink-0">{icon}</div>
+      <div className="min-w-0 w-full">
+        <p className="text-xs text-green-100 leading-tight">{title}</p>
+        <p className="text-lg sm:text-xl font-bold text-white mt-0.5 leading-tight break-words">{value}</p>
+        <p className="text-[11px] text-green-100/90 mt-0.5 leading-snug break-words">{sub}</p>
       </div>
     </div>
   );
