@@ -14,4 +14,5 @@
 
 // Optional. Discord channel > Edit Channel > Integrations > Webhooks > Copy URL.
 // Leave empty to disable alerts. Treat it as a secret: anyone with it can post.
-#define DISCORD_WEBHOOK_URL "https://discord.com/api/webhooks/1576465947080917032/987qyjdT_93JUlZyRuHumpwwNMPiK6txzGNkEOsRnLLKzeyW6LNJFl_NSr-pub0Dk4EZ"
+// Put the real URL only in gateway_secrets.h (gitignored), never in this file.
+#define DISCORD_WEBHOOK_URL ""
