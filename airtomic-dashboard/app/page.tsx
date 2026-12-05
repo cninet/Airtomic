@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Thermometer, Droplets, Sun, Bluetooth,
-  Power, AlertTriangle, CheckCircle2, Radio, LogOut
+  Power, AlertTriangle, CheckCircle2, Radio, LogOut, Wrench
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
 import { endAt, get, limitToLast, onValue, orderByChild, query, ref, set, startAt } from 'firebase/database';
@@ -13,6 +13,10 @@ import LogPanel from '@/app/components/LogPanel';
 
 const HISTORY_LIMIT = 50;
 const MAX_SESSION_EVENTS = 200;
+// Matches kActuatorNodeId in airtomic/src/gateway/main.cpp (physical servos act only for SN01).
+const ACTUATOR_NODE_ID = 'SN01';
+// Matches servo cycle (~1.15s) + minGapMs (3s) in airtomic/src/gateway/servo_actuator.cpp.
+const SERVO_COOLDOWN_MS = 4000;
 
 export default function AirtomicDashboard() {
   const [user, setUser] = useState<User | null | undefined>(undefined); // undefined = still checking login
@@ -20,6 +24,9 @@ export default function AirtomicDashboard() {
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isServoTestMode, setIsServoTestMode] = useState(false);
+  const [cooldownUntil, setCooldownUntil] = useState<{ ac: number; light: number }>({ ac: 0, light: 0 });
+  const [nowMs, setNowMs] = useState(0);
   const [historyByNode, setHistoryByNode] = useState<Record<string, HistoryEntry[]>>({});
   const [historyLoadedByNode, setHistoryLoadedByNode] = useState<Record<string, boolean>>({});
   const [eventsByNode, setEventsByNode] = useState<Record<string, ActivityLogEntry[]>>({});
@@ -32,6 +39,7 @@ export default function AirtomicDashboard() {
     ac: false,
     light: false,
   });
+  const lastCmdWasTestRef = useRef<{ ac: boolean; light: boolean }>({ ac: false, light: false });
 
   const appendEvent = useCallback(
     (nodeId: string, level: LogLevel, tag: string, message: string, ts = Date.now()) => {
@@ -179,11 +187,39 @@ export default function AirtomicDashboard() {
         const prev = prevCmdRef.current;
 
         if (prev.nodeId === activeNodeId) {
-          if (prev.ac && !acPending) {
-            appendEvent(activeNodeId, 'ok', 'ACK', 'Gateway รับคำสั่งปิด AC และลบคำสั่งแล้ว');
+          const acAcked = prev.ac && !acPending;
+          const lightAcked = prev.light && !lightPending;
+          if (acAcked) {
+            const wasTest = lastCmdWasTestRef.current.ac;
+            lastCmdWasTestRef.current.ac = false;
+            appendEvent(
+              activeNodeId,
+              'ok',
+              'ACK',
+              wasTest
+                ? '[TEST] Gateway รับคำสั่งทดสอบ Servo AC และลบคำสั่งแล้ว'
+                : 'Gateway รับคำสั่งปิด AC และลบคำสั่งแล้ว',
+            );
           }
-          if (prev.light && !lightPending) {
-            appendEvent(activeNodeId, 'ok', 'ACK', 'Gateway รับคำสั่งปิด Light และลบคำสั่งแล้ว');
+          if (lightAcked) {
+            const wasTest = lastCmdWasTestRef.current.light;
+            lastCmdWasTestRef.current.light = false;
+            appendEvent(
+              activeNodeId,
+              'ok',
+              'ACK',
+              wasTest
+                ? '[TEST] Gateway รับคำสั่งทดสอบ Servo Light และลบคำสั่งแล้ว'
+                : 'Gateway รับคำสั่งปิด Light และลบคำสั่งแล้ว',
+            );
+          }
+          if (acAcked || lightAcked) {
+            const ackTime = Date.now();
+            setNowMs(ackTime);
+            setCooldownUntil((prevCooldown) => ({
+              ac: acAcked ? ackTime + SERVO_COOLDOWN_MS : prevCooldown.ac,
+              light: lightAcked ? ackTime + SERVO_COOLDOWN_MS : prevCooldown.light,
+            }));
           }
         }
 
@@ -196,6 +232,15 @@ export default function AirtomicDashboard() {
       (err) => appendEvent(activeNodeId, 'error', 'ERR', `อ่านสถานะคำสั่งไม่สำเร็จ: ${err.message}`),
     );
   }, [user, activeNodeId, appendEvent]);
+
+  const hasActiveCooldown = cooldownUntil.ac > nowMs || cooldownUntil.light > nowMs;
+  useEffect(() => {
+    if (!hasActiveCooldown) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [hasActiveCooldown]);
 
   if (user === undefined) return <Centered>กำลังโหลด...</Centered>;
   if (!user) return <Login />;
@@ -217,26 +262,41 @@ export default function AirtomicDashboard() {
   }
 
   const pendingCmd = pendingCmdByNode[data.node_id] ?? { ac: false, light: false };
+  const isActuatorNode = data.node_id === ACTUATOR_NODE_ID;
+  const acCooldownSec = Math.max(0, Math.ceil((cooldownUntil.ac - nowMs) / 1000));
+  const lightCooldownSec = Math.max(0, Math.ceil((cooldownUntil.light - nowMs) / 1000));
   const activeHistory = historyByNode[data.node_id] ?? [];
   const activeHistoryLoaded = historyLoadedByNode[data.node_id] ?? false;
   const activeEvents = eventsByNode[data.node_id] ?? [];
 
   // The gateway polls cmd/<node_id>, acts on it, deletes the command, then reports the new state.
-  const handleTurnOff = async (target: 'AC' | 'LIGHT') => {
-    const key = target.toLowerCase();
+  const handleTurnOff = async (target: 'AC' | 'LIGHT', isTest = false) => {
+    if (isTest && !isActuatorNode) return;
+    const key = target === 'AC' ? 'ac' : 'light';
     setIsSending(true);
     try {
+      lastCmdWasTestRef.current[key] = isTest;
       await set(ref(db, `cmd/${data.node_id}/${key}`), 'OFF');
       appendEvent(
         data.node_id,
         'cmd',
         'CMD',
-        `ส่งคำสั่งปิด ${target === 'AC' ? 'AC' : 'Light'} → cmd/${data.node_id}/${key} = "OFF"`,
+        isTest
+          ? `[TEST] ทดสอบขยับ Servo ${target === 'AC' ? 'AC' : 'Light'} → cmd/${data.node_id}/${key} = "OFF"`
+          : `ส่งคำสั่งปิด ${target === 'AC' ? 'AC' : 'Light'} → cmd/${data.node_id}/${key} = "OFF"`,
       );
     } catch (e) {
+      lastCmdWasTestRef.current[key] = false;
       const msg = (e as Error).message;
       setError(msg);
-      appendEvent(data.node_id, 'error', 'ERR', `ส่งคำสั่งปิด ${target} ไม่สำเร็จ: ${msg}`);
+      appendEvent(
+        data.node_id,
+        'error',
+        'ERR',
+        isTest
+          ? `[TEST] ส่งคำสั่งทดสอบ Servo ${target} ไม่สำเร็จ: ${msg}`
+          : `ส่งคำสั่งปิด ${target} ไม่สำเร็จ: ${msg}`,
+      );
     } finally {
       setIsSending(false);
     }
@@ -366,43 +426,122 @@ export default function AirtomicDashboard() {
 
           {/* Servo Control Card */}
           <div className="bg-green-600 border border-slate-200 rounded-2xl p-6 flex flex-col justify-between space-y-4">
-            <span className="text-xs uppercase tracking-wider text-slate-50 font-semibold">Servo Actuator Control</span>
-            
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs uppercase tracking-wider text-slate-50 font-semibold">Servo Actuator Control</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isServoTestMode}
+                aria-label="เปิด-ปิดโหมดทดสอบ Servo"
+                onClick={() => setIsServoTestMode((prev) => !prev)}
+                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border transition cursor-pointer ${
+                  isServoTestMode
+                    ? 'bg-amber-300 text-slate-950 border-amber-200 shadow-xs'
+                    : 'bg-green-700/80 text-green-50 border-green-500 hover:bg-green-700'
+                }`}
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>Test Servo</span>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                    isServoTestMode ? 'bg-slate-900' : 'bg-green-900/70'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-white transition-transform ${
+                      isServoTestMode ? 'translate-x-3.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+            </div>
+
+            {isServoTestMode && (
+              <div
+                className={`rounded-xl px-3 py-2 text-xs border ${
+                  isActuatorNode
+                    ? 'bg-amber-50 text-amber-900 border-amber-200'
+                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                }`}
+              >
+                {isActuatorNode
+                  ? 'โหมดทดสอบเปิดอยู่: กดปุ่มเพื่อสั่ง Servo ขยับ (0° → 90° → 0°) ได้แม้สถานะเป็น OFF'
+                  : `โหนด ${data.node_id} ไม่มี Servo กายภาพ (Gateway สั่ง Servo เฉพาะ ${ACTUATOR_NODE_ID})`}
+              </div>
+            )}
+
             {/* กล่องควบคุมแอร์ */}
-            <div className="flex items-center justify-between bg-slate-100 p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3.5 rounded-2xl border border-slate-200 shadow-xs">
               <div>
                 <p className="font-medium text-slate-900">เครื่องปรับอากาศ (AC)</p>
-                <p className={`text-xs ${pendingCmd.ac ? 'text-sky-700 font-medium' : data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
+                <p className={`text-xs ${pendingCmd.ac ? 'text-sky-700 font-medium' : acCooldownSec > 0 ? 'text-amber-700 font-medium' : data.ac === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-500'}`}>
                   {pendingCmd.ac
-                    ? 'กำลังรอ Gateway รับคำสั่งปิด...'
-                    : `สถานะ: ${data.ac === 'ON' ? 'เปิดอยู่ (ยืนยันจากแรงสั่น)' : 'ปิดแล้ว'}`}
+                    ? (isServoTestMode ? 'กำลังรอ Gateway ทดสอบ Servo...' : 'กำลังรอ Gateway รับคำสั่งปิด...')
+                    : acCooldownSec > 0
+                      ? `Servo กำลังพัก (รออีก ${acCooldownSec} วิ)`
+                      : `สถานะ: ${data.ac === 'ON' ? 'เปิดอยู่ (ยืนยันจากแรงสั่น)' : 'ปิดแล้ว'}`}
                 </p>
               </div>
               <button
-                onClick={() => handleTurnOff('AC')}
-                disabled={data.ac === 'OFF' || isSending || pendingCmd.ac}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 transition bg-rose-600 hover:bg-rose-500 disabled:bg-slate-300 disabled:text-slate-500"
+                type="button"
+                onClick={() => handleTurnOff('AC', isServoTestMode)}
+                disabled={
+                  isServoTestMode
+                    ? !isActuatorNode || isSending || pendingCmd.ac || acCooldownSec > 0
+                    : data.ac === 'OFF' || isSending || pendingCmd.ac || acCooldownSec > 0
+                }
+                className={`px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 shrink-0 transition disabled:bg-slate-300 disabled:text-slate-500 ${
+                  isServoTestMode
+                    ? 'bg-amber-600 hover:bg-amber-500'
+                    : 'bg-rose-600 hover:bg-rose-500'
+                }`}
               >
-                <Power className="w-4 h-4" /> {pendingCmd.ac ? 'รอรับคำสั่ง' : 'สั่งปิด'}
+                {isServoTestMode ? <Wrench className="w-4 h-4" /> : <Power className="w-4 h-4" />}
+                {pendingCmd.ac
+                  ? 'รอรับคำสั่ง'
+                  : acCooldownSec > 0
+                    ? `รอ ${acCooldownSec}s`
+                    : isServoTestMode
+                      ? 'ทดสอบ'
+                      : 'สั่งปิด'}
               </button>
             </div>
 
             {/* กล่องควบคุมไฟ */}
-            <div className="flex items-center justify-between bg-slate-100 p-3.5 rounded-xl border border-slate-200 shadow-xs">
+            <div className="flex items-center justify-between gap-3 bg-slate-100 p-3.5 rounded-xl border border-slate-200 shadow-xs">
               <div>
                 <p className="font-medium text-slate-900">ไฟส่องสว่าง (Light)</p>
-                <p className={`text-xs ${pendingCmd.light ? 'text-sky-700 font-medium' : data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
+                <p className={`text-xs ${pendingCmd.light ? 'text-sky-700 font-medium' : lightCooldownSec > 0 ? 'text-amber-700 font-medium' : data.light === 'ON' ? 'text-amber-600 font-medium' : 'text-slate-400'}`}>
                   {pendingCmd.light
-                    ? 'กำลังรอ Gateway รับคำสั่งปิด...'
-                    : `สถานะ: ${data.light === 'ON' ? `เปิดอยู่ (${lightText})` : 'ปิดแล้ว'}`}
+                    ? (isServoTestMode ? 'กำลังรอ Gateway ทดสอบ Servo...' : 'กำลังรอ Gateway รับคำสั่งปิด...')
+                    : lightCooldownSec > 0
+                      ? `Servo กำลังพัก (รออีก ${lightCooldownSec} วิ)`
+                      : `สถานะ: ${data.light === 'ON' ? `เปิดอยู่ (${lightText})` : 'ปิดแล้ว'}`}
                 </p>
               </div>
               <button
-                onClick={() => handleTurnOff('LIGHT')}
-                disabled={data.light === 'OFF' || isSending || pendingCmd.light}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 transition bg-rose-600 hover:bg-rose-500 disabled:bg-slate-200 disabled:text-slate-400"
+                type="button"
+                onClick={() => handleTurnOff('LIGHT', isServoTestMode)}
+                disabled={
+                  isServoTestMode
+                    ? !isActuatorNode || isSending || pendingCmd.light || lightCooldownSec > 0
+                    : data.light === 'OFF' || isSending || pendingCmd.light || lightCooldownSec > 0
+                }
+                className={`px-4 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1.5 shrink-0 transition disabled:bg-slate-200 disabled:text-slate-400 ${
+                  isServoTestMode
+                    ? 'bg-amber-600 hover:bg-amber-500'
+                    : 'bg-rose-600 hover:bg-rose-500'
+                }`}
               >
-                <Power className="w-4 h-4" /> {pendingCmd.light ? 'รอรับคำสั่ง' : 'สั่งปิด'}
+                {isServoTestMode ? <Wrench className="w-4 h-4" /> : <Power className="w-4 h-4" />}
+                {pendingCmd.light
+                  ? 'รอรับคำสั่ง'
+                  : lightCooldownSec > 0
+                    ? `รอ ${lightCooldownSec}s`
+                    : isServoTestMode
+                      ? 'ทดสอบ'
+                      : 'สั่งปิด'}
               </button>
             </div>
           </div>
