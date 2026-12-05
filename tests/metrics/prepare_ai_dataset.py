@@ -188,12 +188,12 @@ def compute_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
                 t_delta = 0.0
             temp_delta_list.append(round(t_delta, 2))
 
-            # Light hysteresis (LDR ADC >=1800 ON, <=1400 OFF)
+            # Light hysteresis (brightness-normalized LDR ADC >=1500 ON, <=1000 OFF)
             lraw = float(row["light_raw"]) if pd.notna(row["light_raw"]) else -1.0
             if lraw >= 0:
-                if light_on == 0 and lraw >= 1800:
+                if light_on == 0 and lraw >= 1500:
                     light_on = 1
-                elif light_on == 1 and lraw <= 1400:
+                elif light_on == 1 and lraw <= 1000:
                     light_on = 0
             elif str(row.get("light", "")).upper() in ("ON", "OFF"):
                 light_on = 1 if str(row.get("light", "")).upper() == "ON" else 0

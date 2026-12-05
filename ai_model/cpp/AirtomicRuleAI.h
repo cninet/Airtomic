@@ -63,8 +63,8 @@ struct RuleAIConfig {
   // Light detection (supports either BH1750 lux or LDR lightRaw)
   // NOTE: Set true if using an active-low LDR module such as KY-018 (bright -> low ADC).
   bool lightInverted = false;
-  int16_t lightRawOnThreshold = 1800;
-  int16_t lightRawOffThreshold = 1400;
+  int16_t lightRawOnThreshold = 1500;
+  int16_t lightRawOffThreshold = 1000;
   float luxOnThreshold = 60.0f;
   float luxOffThreshold = 35.0f;
 

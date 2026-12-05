@@ -132,7 +132,10 @@ void pollDoorDistance() {
 
 LocalReadings readLocalSensors(bool includeDistance) {
   const float distCm = includeDistance ? takeDoorDistanceCm() : -1.0f;
-  LocalReadings readings{analogRead(kLdrPin), -1, distCm};
+  // Active-low 3-pin LDR module (dark -> 4095, bright -> lower ADC); invert to brightness 0..4095.
+  const int rawAdc = analogRead(kLdrPin);
+  const int lightRaw = (rawAdc >= 4095) ? 0 : ((rawAdc <= 0) ? 4095 : (4095 - rawAdc));
+  LocalReadings readings{lightRaw, -1, distCm};
   if (esp_timer_get_time() < pirReadyAtUs) {
     return readings;
   }
