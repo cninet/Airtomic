@@ -1,0 +1,12 @@
+# E5 / M8: never commit credentials used to test or deploy the database rules.
+# test_rules.sh reads FB_PASSWORD from the environment; keep any local env file here ignored.
+.env
+.env.*
+# Firebase Admin SDK service-account keys (full database access, bypass all rules).
+*-firebase-adminsdk-*.json
+service-account*.json
+serviceAccount*.json
+# Firebase CLI local state and debug logs.
+.firebase/
+firebase-debug.log
+database-debug.log
