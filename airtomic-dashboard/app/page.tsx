@@ -6,13 +6,13 @@ import {
   Power, AlertTriangle, CheckCircle2, Radio, LogOut
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
-import { limitToLast, onValue, orderByChild, query, ref, set } from 'firebase/database';
+import { endAt, get, limitToLast, onValue, orderByChild, query, ref, set, startAt } from 'firebase/database';
 import { auth, db } from '@/firebase';
 import { ActivityLogEntry, HistoryEntry, LogLevel, TelemetryData } from '@/interfaces';
 import LogPanel from '@/app/components/LogPanel';
 
-const HISTORY_LIMIT = 30;
-const MAX_SESSION_EVENTS = 100;
+const HISTORY_LIMIT = 50;
+const MAX_SESSION_EVENTS = 200;
 
 export default function AirtomicDashboard() {
   const [user, setUser] = useState<User | null | undefined>(undefined); // undefined = still checking login
@@ -146,6 +146,26 @@ export default function AirtomicDashboard() {
       },
     );
   }, [user, activeNodeId, appendEvent]);
+
+  const handleQueryHistoryRange = useCallback(
+    async (nodeId: string, startMs: number, endMs: number): Promise<HistoryEntry[]> => {
+      const rangeQuery = query(
+        ref(db, `history/${nodeId}`),
+        orderByChild('ts'),
+        startAt(startMs),
+        endAt(endMs),
+      );
+      const snap = await get(rangeQuery);
+      const rows: HistoryEntry[] = [];
+      snap.forEach((child) => {
+        const val = child.val() as TelemetryData | null;
+        if (val) rows.push({ id: child.key ?? `${val.seq}`, ...val });
+      });
+      rows.sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0) || b.seq - a.seq);
+      return rows;
+    },
+    [],
+  );
 
   // Remote command watch: tracks cmd/<node_id> while waiting for Gateway to consume it.
   useEffect(() => {
@@ -404,6 +424,7 @@ export default function AirtomicDashboard() {
           historyLoaded={activeHistoryLoaded}
           pendingCmd={pendingCmd}
           onClearEvents={handleClearEvents}
+          onQueryHistoryRange={handleQueryHistoryRange}
         />
 
       </div>
