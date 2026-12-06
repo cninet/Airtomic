@@ -1,0 +1,15 @@
+# Airtomic Short Bench Tests: End-to-End Latency & Auto-Recovery Time
+# กรอกผลทดสอบจริงด้านล่าง (บรรทัดที่ขึ้นต้นด้วย # จะถูกข้ามอัตโนมัติโดย analyze_metrics.py)
+# test_type ที่รองรับ:
+#   E2E_SENSOR_TO_DASHBOARD : เวลาตั้งแต่ Sensor Node ส่ง (หรือขยับ PIR/SW-420) จนขึ้นบน Dashboard (หน่วย ms, แนะนำ 20-30 ครั้ง)
+#   E2E_DASHBOARD_TO_SERVO  : เวลาตั้งแต่กดปุ่ม "สั่งปิด" บน Dashboard จน Servo ขยับเสร็จ (หน่วย ms, แนะนำ 10-20 ครั้ง)
+#   E2E_SENSOR_TO_SERVO     : เวลาตั้งแต่ Gateway รับแพ็กเก็ตเงื่อนไข Auto-Off จน Servo กดเสร็จ (หน่วย ms)
+#   RECOVERY_WIFI_DROP      : เวลาตั้งแต่เปิด Wi-Fi Hotspot กลับคืนจน Gateway ขึ้น Firebase saved แพ็กเก็ตแรก (หน่วย s, แนะนำ 3-5 ครั้ง)
+#   RECOVERY_POWER_CYCLE    : เวลาตั้งแต่เสียบไฟ Gateway/Node กลับคืนจนส่งข้อมูลขึ้น Firebase สำเร็จ (หน่วย s, แนะนำ 3-5 ครั้ง)
+#
+# ตัวอย่างการกรอกจริง (ลบเครื่องหมาย # ข้างหน้าเมื่อกรอกค่าจริง):
+# 1,E2E_SENSOR_TO_DASHBOARD,SN01,312.5,ms,PASS,Measured via Gateway Serial -> Dashboard ts
+# 2,E2E_DASHBOARD_TO_SERVO,SN01,1480.0,ms,PASS,Pressed AC OFF on Dashboard (1.5s poll + servo)
+# 3,RECOVERY_WIFI_DROP,GW01,14.2,s,PASS,Hotspot off 60s -> Store-and-forward flushed 12 pkts
+# 4,RECOVERY_POWER_CYCLE,GW01,19.8,s,PASS,Unplugged GW01 15s -> auto Wi-Fi+NTP+Firebase
+trial_id,test_type,node_id,value,unit,pass_fail,notes
