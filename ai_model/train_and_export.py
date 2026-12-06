@@ -79,6 +79,7 @@ AC_LAG_30S = 6      # ~30s
 AC_LAG_60S = 12     # ~60s
 AC_LAG_120S = 24    # ~120s
 AC_TEMP_EMA_ALPHA = 2.0 / 7.0  # span=6 causal EMA (exact match to C++ 1-liner)
+SENSOR_GAP_RESET_SEC = 30.0    # Reset sample-indexed ring buffers/EMA on >30s packet gaps
 AC_LOGREG_C = 0.2              # Stronger L2 regularization prevents collinear sign-flips
 AC_MAX_CLASS_WEIGHT = 3.0      # Cap minority class weight so steady-state T50 stays ~25C
 
@@ -216,9 +217,12 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
     pir_ring = np.zeros(PIR_WIN_LONG, dtype=np.int32)
     pir_ring_idx = 0
     pir_ring_count = 0
+    has_last_valid_pir = False
+    last_valid_pir_ms = 0
 
     grace_ms = int(round(DOOR_EXIT_GRACE_SEC * 1000.0))
     ajar_ms = int(round(DOOR_AJAR_TIMEOUT_SEC * 1000.0))
+    gap_reset_ms = int(round(SENSOR_GAP_RESET_SEC * 1000.0))
 
     for i in range(n):
         now_ms = int(ts[i])
@@ -257,6 +261,12 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
             if not pir_ready:
                 pir_ready = True
                 pir_ready_ms = now_ms
+            if has_last_valid_pir and (now_ms - last_valid_pir_ms) >= gap_reset_ms:
+                pir_ring[:] = 0
+                pir_ring_idx = 0
+                pir_ring_count = 0
+            has_last_valid_pir = True
+            last_valid_pir_ms = now_ms
             if p_bin == 1:
                 has_ever_motion = True
                 last_motion_ms = now_ms
@@ -317,6 +327,7 @@ def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     Returns (features[n, 6], valid_mask[n]).
     """
     n = len(df)
+    ts = df["timestamp_ms"].to_numpy(dtype=np.int64)
     temp = df["temperature_c"].to_numpy(dtype=np.float64)
     hum = df["humidity_pct"].to_numpy(dtype=np.float64)
 
@@ -331,12 +342,25 @@ def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     ema_initialized = False
     temp_ema = 25.0
     hum_ema = 50.0
+    has_last_valid_dht = False
+    last_valid_dht_ms = 0
+    gap_reset_ms = int(round(SENSOR_GAP_RESET_SEC * 1000.0))
 
     for i in range(n):
         tc = float(temp[i])
         hp = float(hum[i])
         if not (math.isfinite(tc) and math.isfinite(hp)):
             continue
+
+        now_ms = int(ts[i])
+        if has_last_valid_dht and (now_ms - last_valid_dht_ms) >= gap_reset_ms:
+            t_ring[:] = 0.0
+            h_ring[:] = 0.0
+            ring_idx = 0
+            ring_count = 0
+            ema_initialized = False
+        has_last_valid_dht = True
+        last_valid_dht_ms = now_ms
 
         valid[i] = True
         if not ema_initialized:

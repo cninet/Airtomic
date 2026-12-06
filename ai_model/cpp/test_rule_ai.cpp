@@ -791,6 +791,143 @@ void testVerifiedOffLocksTargetAgainstDoublePress() {
   assert(firedAgainNextAbsence);
 }
 
+// ============================================================================
+// 23. Permanent DHT11 Outage Falls Back Safely (Never Latches acOn=true Forever)
+// ============================================================================
+void testDhtPermanentFaultFallsBackAndRecovers() {
+  // Part A: AC=ON via ML (15°C, 82%RH, vib=0), then DHT11 dies permanently.
+  // Must hold acOn=true while < dhtNanHoldTimeoutMs (30s in roomDefault), then fall back to SW-420
+  // (vib=0 -> acOn=false) so Auto-Off never triggers blind AC retries.
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    uint64_t t = 0;
+    for (int i = 0; i < 10; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 0, 0));
+      assert(d.acOn);
+    }
+    const uint64_t lastValidMs = t - 5000;
+
+    // 5 NaN packets (5s..25s < 30s hold): holds last ML AC state
+    for (int k = 1; k <= 5; ++k, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 0));
+      assert(t - lastValidMs < engine.config().dhtNanHoldTimeoutMs);
+      assert(d.acOn);
+    }
+
+    // At +30s (>= dhtNanHoldTimeoutMs): exits hold -> falls back to SW-420 (vib=0 -> acOn=false)
+    RoomDecision dFallback = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 0));
+    t += 5000;
+    assert(!dFallback.acOn);
+
+    // Exiting room while DHT11 remains dead must NOT fire blind AC Auto-Off presses
+    engine.update(makeSample(t, 1, 30.0f, NAN, NAN, 0, 0));
+    t += 5000;
+    for (int i = 0; i < 60; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 105.0f, NAN, NAN, 0, 0));
+      assert(!d.acOn);
+      assert(!d.shouldTurnOffAc);
+    }
+
+    // DHT11 later recovers at warm 29°C: fresh re-init classifies OFF cleanly without stale deltas
+    RoomDecision dRecOff = engine.update(makeSample(t, 1, 105.0f, 29.0f, 55.0f, 0, 0));
+    assert(!dRecOff.acOn);
+  }
+
+  // Part B: DHT11 dies permanently while SW-420 IS vibrating (vib=1) -> seamlessly keeps AC ON,
+  // then turns OFF once vibration stops past acVibOffGraceMs.
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+    uint64_t t = 0;
+    for (int i = 0; i < 6; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 0, 1));
+      assert(d.acOn);
+    }
+    // Prolonged DHT NaN with vib=1: stays ON past 15s hold timeout
+    for (int i = 0; i < 6; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 1));
+      assert(d.acOn);
+    }
+    // Vibration stops -> turns OFF after acVibOffGraceMs (8s in demoFast)
+    engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 0));
+    t += 5000;
+    RoomDecision dOff = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 0));
+    assert(!dOff.acOn);
+  }
+
+  // Part C: DHT11 dies permanently AND SW-420 is invalid (vib=-1) -> fail-safe acOn=false
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+    uint64_t t = 0;
+    for (int i = 0; i < 6; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 0, -1));
+      assert(d.acOn);
+    }
+    // 5s & 10s hold (< 15s), then 15s timeout clears acOn safely
+    assert(engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, -1)).acOn);
+    t += 5000;
+    assert(engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, -1)).acOn);
+    t += 5000;
+    RoomDecision dFailSafe = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, -1));
+    assert(!dFailSafe.acOn);
+  }
+}
+
+// ============================================================================
+// 24. Packet Gap (> sensorGapResetMs) Resets AC, PIR & Vib Ring Buffers Cleanly
+// ============================================================================
+void testPacketGapResetsAcAndPirRingBuffers() {
+  // Part A: AC gap reset prevents bogus cross-gap deltas & stale EMA lag
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    uint64_t t = 0;
+    // Steady cold AC ON (15°C, 82%RH) for 2 minutes (fills full 120s AC ring buffer)
+    for (int i = 0; i < 25; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 0, 0));
+      assert(d.acOn);
+    }
+    // Simulate 5-minute Sensor Node disconnect (300s gap >= sensorGapResetMs=30s).
+    // On reconnect, AC is still ON at 21.0°C (compressor cycled higher).
+    // Without gap reset, temp_ema_d15s..d120s would see a huge +6°C warming jump and falsely drop P(ON).
+    t += 300000;
+    RoomDecision dStillOn = engine.update(makeSample(t, 1, 105.0f, 21.0f, 75.0f, 0, 0));
+    assert(dStillOn.acOn);
+    assert(engine.lastAcProbability() >= 0.85f);
+
+    // Another 5-minute gap, during which AC was turned OFF (now 29.5°C, 55%RH).
+    // Gap reset lets Model 2 classify OFF immediately without waiting for stale 21°C EMA to decay.
+    t += 300000;
+    RoomDecision dNowOff = engine.update(makeSample(t, 1, 105.0f, 29.5f, 55.0f, 0, 0));
+    assert(!dNowOff.acOn);
+    assert(engine.lastAcProbability() <= 0.15f);
+  }
+
+  // Part B: PIR gap reset clears stale motion history from before a long outage
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    uint64_t t = 0;
+    // Active motion for 2.5 minutes (fills PIR ring with 1s -> pir_rate_short/mid/long = 1.0)
+    for (int i = 0; i < 30; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 0, 0));
+      assert(d.state == RoomState::AWAKE);
+    }
+    // 10-minute packet outage while person falls asleep inside (no door event)
+    t += 600000;
+    RoomDecision dAfterGap = engine.update(makeSample(t, 0, 105.0f, 15.0f, 82.0f, 0, 0));
+    // Stale PIR ring must be cleared so pir_rate_* = 0.0 -> immediately SLEEPING (not AWAKE)
+    assert(dAfterGap.state == RoomState::SLEEPING);
+  }
+
+  // Part C: SW-420 fallback vib ring resets across long gap (single stray spikes don't combine)
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    RoomDecision d1 = engine.update(makeSample(0, 1, 105.0f, NAN, NAN, 0, 1));
+    assert(!d1.acOn);
+    // 5 minutes later, another single stray vib=1 must NOT combine with the 5-min-old hit
+    RoomDecision d2 = engine.update(makeSample(300000, 1, 105.0f, NAN, NAN, 0, 1));
+    assert(!d2.acOn);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -816,7 +953,9 @@ int main() {
   testModel2HumidOffAndDryOnGeneralization();
   testAcDebounceRejectsBriefJitterAndFalseVerify();
   testVerifiedOffLocksTargetAgainstDoublePress();
+  testDhtPermanentFaultFallsBackAndRecovers();
+  testPacketGapResetsAcAndPirRingBuffers();
 
-  std::cout << "All 22 C++ Airtomic On-Device ML tests passed!\n";
+  std::cout << "All 24 C++ Airtomic On-Device ML tests passed!\n";
   return 0;
 }

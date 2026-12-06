@@ -78,6 +78,8 @@ struct RuleAIConfig {
   float acProbaOffThreshold = 0.40f;
   uint8_t acOnDebounceSamples = 3;     // Require 3 consecutive ticks >= onThreshold (~15s)
   uint8_t acOffDebounceSamples = 4;    // Require 4 consecutive ticks <= offThreshold (~20s)
+  uint32_t dhtNanHoldTimeoutMs = 30000; // Hold last ML AC state on transient NaN, then fallback
+  uint32_t sensorGapResetMs = 30000;    // Reset sample-indexed ring buffers/EMA after long packet gap
   uint8_t vibWindowSize = 4;           // Fallback sliding window size (4 * 5s = 20s)
   uint8_t vibOnMinHits = 2;            // Fallback minimum hits
   uint32_t acVibOffGraceMs = 15000;    // Fallback vib=0 grace
@@ -127,6 +129,7 @@ struct RuleAIConfig {
     RuleAIConfig c;
     c.acOnDebounceSamples = 3;
     c.acOffDebounceSamples = 3;
+    c.dhtNanHoldTimeoutMs = 15000;
     c.acVibOffGraceMs = 8000;
     c.tempTrendWindowMs = 30000;
     c.doorBootRecoveryWindowMs = 45000;
@@ -202,6 +205,10 @@ class AirtomicRuleEngine {
   void updateMotion(const SensorInput &input);
   void updateVerificationAndActions(const SensorInput &input, RoomDecision &out);
 
+  void resetAcMlHistory();
+  void resetVibHistory();
+  void resetPirHistory();
+
   float pirRingMean(uint8_t window) const;
   float acRingLagDiff(const float ring[kAcHistCapacity], float curVal, uint8_t lag) const;
 
@@ -223,10 +230,14 @@ class AirtomicRuleEngine {
   bool tempEmaInitialized_ = false;
   float tempEma30_ = 25.0f;
   float humEma30_ = 50.0f;
+  bool hasLastValidDht_ = false;
+  uint64_t lastValidDhtMs_ = 0;
 
   uint8_t vibHistory_[kMaxVibHistory] = {};
   uint8_t vibWriteIdx_ = 0;
   uint8_t vibSampleCount_ = 0;
+  bool hasLastVibSample_ = false;
+  uint64_t lastVibSampleMs_ = 0;
   bool hasLastVibOne_ = false;
   uint64_t lastVibOneMs_ = 0;
 
@@ -250,6 +261,8 @@ class AirtomicRuleEngine {
   uint8_t pirHistory_[airtomic_ml::kPirWinLong] = {};
   uint8_t pirWriteIdx_ = 0;
   uint8_t pirSampleCount_ = 0;
+  bool hasLastValidPir_ = false;
+  uint64_t lastValidPirMs_ = 0;
 
   // Doorway (HC-SR04) tracking
   float doorBaselineCm_ = -1.0f;

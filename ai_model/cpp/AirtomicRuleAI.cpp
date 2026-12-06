@@ -67,28 +67,11 @@ void AirtomicRuleEngine::reset() {
 
   acOn_ = false;
   lightOn_ = false;
-  lastAcProba_ = 0.0f;
-  acOnStreak_ = 0;
-  acOffStreak_ = 0;
+  resetAcMlHistory();
+  hasLastValidDht_ = false;
+  lastValidDhtMs_ = 0;
 
-  std::fill(tempHistory_, tempHistory_ + kAcHistCapacity, 0.0f);
-  std::fill(humHistory_, humHistory_ + kAcHistCapacity, 0.0f);
-  acWriteIdx_ = 0;
-  acSampleCount_ = 0;
-  tempEmaInitialized_ = false;
-  tempEma30_ = 25.0f;
-  humEma30_ = 50.0f;
-
-  std::fill(vibHistory_, vibHistory_ + kMaxVibHistory, 0);
-  vibWriteIdx_ = 0;
-  vibSampleCount_ = 0;
-  hasLastVibOne_ = false;
-  lastVibOneMs_ = 0;
-
-  hasTempAnchor_ = false;
-  tempAnchorC_ = NAN;
-  tempAnchorMs_ = 0;
-  lastTempDeltaC_ = 0.0f;
+  resetVibHistory();
 
   hasLastLightToggle_ = false;
   lastHumanLightToggleMs_ = 0;
@@ -100,9 +83,9 @@ void AirtomicRuleEngine::reset() {
   lastMotionMs_ = 0;
   pirReady_ = false;
   pirReadyAtMs_ = 0;
-  std::fill(pirHistory_, pirHistory_ + airtomic_ml::kPirWinLong, 0);
-  pirWriteIdx_ = 0;
-  pirSampleCount_ = 0;
+  resetPirHistory();
+  hasLastValidPir_ = false;
+  lastValidPirMs_ = 0;
 
   doorBaselineCm_ = (cfg_.doorBaselineCm > 0.0f) ? cfg_.doorBaselineCm : -1.0f;
   lastDoorDropCm_ = 0.0f;
@@ -146,10 +129,41 @@ void AirtomicRuleEngine::setConfig(const RuleAIConfig &config) {
     doorBaselineCm_ = cfg_.doorBaselineCm;
   }
   if (cfg_.vibWindowSize != prevWindow) {
-    std::fill(vibHistory_, vibHistory_ + kMaxVibHistory, 0);
-    vibWriteIdx_ = 0;
-    vibSampleCount_ = 0;
+    resetVibHistory();
   }
+}
+
+void AirtomicRuleEngine::resetAcMlHistory() {
+  lastAcProba_ = 0.0f;
+  acOnStreak_ = 0;
+  acOffStreak_ = 0;
+  std::fill(tempHistory_, tempHistory_ + kAcHistCapacity, 0.0f);
+  std::fill(humHistory_, humHistory_ + kAcHistCapacity, 0.0f);
+  acWriteIdx_ = 0;
+  acSampleCount_ = 0;
+  tempEmaInitialized_ = false;
+  tempEma30_ = 25.0f;
+  humEma30_ = 50.0f;
+  hasTempAnchor_ = false;
+  tempAnchorC_ = NAN;
+  tempAnchorMs_ = 0;
+  lastTempDeltaC_ = 0.0f;
+}
+
+void AirtomicRuleEngine::resetVibHistory() {
+  std::fill(vibHistory_, vibHistory_ + kMaxVibHistory, 0);
+  vibWriteIdx_ = 0;
+  vibSampleCount_ = 0;
+  hasLastVibSample_ = false;
+  lastVibSampleMs_ = 0;
+  hasLastVibOne_ = false;
+  lastVibOneMs_ = 0;
+}
+
+void AirtomicRuleEngine::resetPirHistory() {
+  std::fill(pirHistory_, pirHistory_ + airtomic_ml::kPirWinLong, 0);
+  pirWriteIdx_ = 0;
+  pirSampleCount_ = 0;
 }
 
 void AirtomicRuleEngine::notifyAutoOffTriggered(bool targetedAc, bool targetedLight,
@@ -249,8 +263,22 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
 
   // 2. AC ON/OFF via Model 2 (On-Device Logistic Regression on DHT11 temp EMA + causal deltas)
   const bool dhtValid = std::isfinite(input.tempC) && std::isfinite(input.humPct);
+  bool dhtFaultTimedOut = false;
   if (cfg_.useMlAcModel && airtomic_ml::kHasTrainedAcModel) {
     if (dhtValid) {
+      // Reset stale sample-indexed ring buffers/EMA if packets dropped for longer than sensorGapResetMs.
+      if (hasLastValidDht_ && cfg_.sensorGapResetMs > 0 &&
+          elapsedMs(nowMs, lastValidDhtMs_) >= cfg_.sensorGapResetMs) {
+        resetAcMlHistory();
+      }
+      hasLastValidDht_ = true;
+      lastValidDhtMs_ = nowMs;
+
+      // Clear fallback vibration buffer while DHT11 is healthy so any later fallback starts fresh.
+      if (vibSampleCount_ > 0 || hasLastVibOne_ || hasLastVibSample_) {
+        resetVibHistory();
+      }
+
       if (!tempEmaInitialized_) {
         tempEma30_ = input.tempC;
         humEma30_ = input.humPct;
@@ -280,7 +308,7 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
 
       lastAcProba_ = airtomic_ml::predictAcOnProba(acFeat);
       if (acSampleCount_ == 1) {
-        // Immediate boot-time classification before hysteresis/debounce latches
+        // Immediate boot-time / post-gap classification before hysteresis/debounce latches
         acOn_ = (lastAcProba_ >= 0.5f);
         acOnStreak_ = 0;
         acOffStreak_ = 0;
@@ -317,13 +345,25 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
     }
 
     if (acSampleCount_ > 0) {
-      // Transient DHT11 read error (NaN): hold last known ML AC state instead of letting vib=0 wipe it.
-      return;
+      // Transient DHT11 read error (NaN): hold last known ML AC state up to dhtNanHoldTimeoutMs.
+      if (hasLastValidDht_ && elapsedMs(nowMs, lastValidDhtMs_) < cfg_.dhtNanHoldTimeoutMs) {
+        return;
+      }
+      // Prolonged DHT11 outage: discard stale ML buffers so recovery starts fresh and fall back.
+      resetAcMlHistory();
+      dhtFaultTimedOut = true;
     }
   }
 
-  // Fallback AC detection via debounced SW-420 vibration only when DHT11 is disconnected/NaN
+  // Fallback AC detection via debounced SW-420 vibration when DHT11 is disconnected/timed-out
   if (input.vib == 0 || input.vib == 1) {
+    if (hasLastVibSample_ && cfg_.sensorGapResetMs > 0 &&
+        elapsedMs(nowMs, lastVibSampleMs_) >= cfg_.sensorGapResetMs) {
+      resetVibHistory();
+    }
+    hasLastVibSample_ = true;
+    lastVibSampleMs_ = nowMs;
+
     const uint8_t maxWindow = kMaxVibHistory;
     const uint8_t window =
         std::max<uint8_t>(1, std::min<uint8_t>(cfg_.vibWindowSize, maxWindow));
@@ -353,6 +393,10 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
         acOn_ = false;
       }
     }
+  } else if (dhtFaultTimedOut) {
+    // Both DHT11 (timed out) and SW-420 (invalid) are unavailable: fail-safe OFF so acOn_ cannot
+    // stay latched true forever and trigger blind AC servo presses.
+    acOn_ = false;
   }
 }
 
@@ -430,6 +474,14 @@ void AirtomicRuleEngine::updateMotion(const SensorInput &input) {
     pirReady_ = true;
     pirReadyAtMs_ = nowMs;
   }
+
+  // Reset stale sample-indexed PIR history if packets dropped for longer than sensorGapResetMs.
+  if (hasLastValidPir_ && cfg_.sensorGapResetMs > 0 &&
+      elapsedMs(nowMs, lastValidPirMs_) >= cfg_.sensorGapResetMs) {
+    resetPirHistory();
+  }
+  hasLastValidPir_ = true;
+  lastValidPirMs_ = nowMs;
 
   const uint8_t pBin = (input.pir == 1) ? 1u : 0u;
   if (pBin == 1u) {
