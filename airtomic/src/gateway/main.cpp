@@ -75,7 +75,16 @@ constexpr uint32_t kWifiBlinkMs = 250;
 constexpr uint32_t kPacketWinkMs = 100;
 constexpr uint32_t kWifiRetryIntervalMs = 20000;
 
-enum AlertKind : uint8_t { kAlertWasting = 0, kAlertDoorOpen = 1, kAlertKindCount };
+enum AlertKind : uint8_t {
+  kAlertWasting = 0,
+  kAlertDoorOpen = 1,
+  kAlertAutoOffSkipped = 2,  // AI wanted to turn off but no servo could press
+  kAlertKindCount
+};
+// AC / light ON<->OFF messages: at most one per device per node per this gap, so a
+// flickering vibration or LDR reading does not spam. A change inside the gap is
+// reported once the gap passes, if it still holds.
+constexpr uint32_t kDeviceMinGapMs = 60UL * 1000;
 
 struct AlertMsg {
   char text[640];  // Thai UTF-8 is 3 bytes per character
@@ -139,6 +148,11 @@ struct NodeAiSlot {
   bool hasLastPacket = false;
   uint32_t lastPacketMs = 0;
   SummaryStats stats;
+  // Last AC / light state reported to Discord ([0] = AC, [1] = light).
+  bool deviceKnown = false;
+  bool reportedOn[2] = {};
+  bool deviceAlerted[2] = {};
+  uint32_t lastDeviceAlertMs[2] = {};
 };
 
 QueueHandle_t radioQueue = nullptr;
@@ -223,6 +237,36 @@ bool cooldownPassed(const NodeAiSlot &slot, AlertKind kind, uint32_t now) {
 void markAlerted(NodeAiSlot &slot, AlertKind kind, uint32_t now) {
   slot.alerted[kind] = true;
   slot.lastAlertMs[kind] = now;
+}
+
+const char *targetThai(airtomic_servo::Target target) {
+  return target == airtomic_servo::Target::Ac ? "แอร์" : "ไฟ";
+}
+
+// Reports AC / light turning ON or OFF, however it happened (by hand, servo, ...).
+// The first decision after boot only sets the baseline.
+void notifyDeviceChanges(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
+  const bool on[2] = {decision.acOn, decision.lightOn};
+  if (!slot.deviceKnown) {
+    slot.deviceKnown = true;
+    slot.reportedOn[0] = on[0];
+    slot.reportedOn[1] = on[1];
+    return;
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (on[i] == slot.reportedOn[i]) continue;
+    if (slot.deviceAlerted[i] && now - slot.lastDeviceAlertMs[i] < kDeviceMinGapMs) continue;
+    const char *name = i == 0 ? "แอร์" : "ไฟ";
+    const char *how = i == 0 ? "ยืนยันจากแรงสั่น" : "ยืนยันจากเซนเซอร์แสง";
+    const bool sent = on[i]
+        ? queueDiscord("🔌 **[%s] %sเปิดแล้ว** (%s)", slot.nodeId, name, how)
+        : queueDiscord("✅ **[%s] %sปิดแล้ว** (%s)", slot.nodeId, name, how);
+    if (sent) {
+      slot.reportedOn[i] = on[i];
+      slot.deviceAlerted[i] = true;
+      slot.lastDeviceAlertMs[i] = now;
+    }
+  }
 }
 
 void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
@@ -455,16 +499,19 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
   if (state.pendingClear || !requestedOff) return;
 
   const char *targetName = airtomic_servo::targetToString(state.target);
+  const char *name = targetThai(state.target);
   if (!airtomic_servo::isServoConfigured(state.target)) {
     Serial.printf("Remote CMD %s %s=OFF skipped (no servo wired); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("⚠️ **[%s] Dashboard สั่งปิด%s** แต่ไม่ได้กด (ยังไม่ได้ต่อ servo)", nodeId, name);
     return;
   }
   if (airtomic_servo::isServoEmergencyStopped()) {
     Serial.printf("Remote CMD %s %s=OFF rejected (emergency stop); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("⛔ **[%s] Dashboard สั่งปิด%s** แต่ไม่ได้กด (servo หยุดฉุกเฉินอยู่)", nodeId, name);
     return;
   }
 
@@ -472,6 +519,7 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
           state.target, airtomic_servo::TriggerSource::RemoteCmd, nodeId)) {
     outNotified = true;
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("🖐️ **[%s] Dashboard สั่งปิด%s** · servo กดสวิตช์แล้ว", nodeId, name);
   } else {
     Serial.printf("Remote CMD %s %s=OFF deferred (servo busy/cooldown)\n",
                   nodeId, targetName);
@@ -550,6 +598,7 @@ void handlePacket(const ReceivedPacket &packet) {
 
     // Notify before any early return below, since some AI events fire only once.
     notifyAiEvents(*slot, decision, now);
+    notifyDeviceChanges(*slot, decision, now);
     notifyClimate(*slot, upload.reading);
     accumulateStats(*slot, upload.reading, decision, now);
   }
@@ -597,12 +646,27 @@ void handlePacket(const ReceivedPacket &packet) {
     if ((triggeredAc || triggeredLight) && slot != nullptr) {
       slot->engine.notifyAutoOffTriggered(triggeredAc, triggeredLight, nowAiMs);
     }
+    if (triggeredAc || triggeredLight) {
+      queueDiscord("🤖 **[%s] AI สั่งปิด%s%s%s อัตโนมัติ** (ไม่มีคนอยู่) · servo กดสวิตช์แล้ว",
+                   reading.node_id, triggeredAc ? "แอร์" : "",
+                   triggeredAc && triggeredLight ? "และ" : "", triggeredLight ? "ไฟ" : "");
+    }
 
     const bool dryRunAc = decision.shouldTurnOffAc && !triggeredAc;
     const bool dryRunLight = decision.shouldTurnOffLight && !triggeredLight;
     if (dryRunAc || dryRunLight) {
       Serial.printf("AI %s AUTO-OFF (dry-run/deferred): ac=%d light=%d\n",
                     reading.node_id, dryRunAc ? 1 : 0, dryRunLight ? 1 : 0);
+      // Without a press the AI asks again on every packet, so rate-limit this message.
+      if (slot != nullptr && cooldownPassed(*slot, kAlertAutoOffSkipped, now) &&
+          queueDiscord("🤖 **[%s] AI ต้องการปิด%s%s%s อัตโนมัติ** แต่ไม่ได้กด (%s)",
+                       reading.node_id, dryRunAc ? "แอร์" : "",
+                       dryRunAc && dryRunLight ? "และ" : "", dryRunLight ? "ไฟ" : "",
+                       !isActuatorNode ? "ไม่มี servo สำหรับ node นี้"
+                       : airtomic_servo::isServoEmergencyStopped() ? "servo หยุดฉุกเฉินอยู่"
+                       : "servo ไม่ว่าง/ยังไม่ได้ต่อ")) {
+        markAlerted(*slot, kAlertAutoOffSkipped, now);
+      }
     }
   }
 }
