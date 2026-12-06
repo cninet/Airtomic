@@ -68,6 +68,8 @@ void AirtomicRuleEngine::reset() {
   acOn_ = false;
   lightOn_ = false;
   lastAcProba_ = 0.0f;
+  acOnStreak_ = 0;
+  acOffStreak_ = 0;
 
   std::fill(tempHistory_, tempHistory_ + kAcHistCapacity, 0.0f);
   std::fill(humHistory_, humHistory_ + kAcHistCapacity, 0.0f);
@@ -130,6 +132,8 @@ void AirtomicRuleEngine::reset() {
   verification_ = VerificationStatus::NONE;
   verifyTargetAc_ = false;
   verifyTargetLight_ = false;
+  acVerifiedOff_ = false;
+  lightVerifiedOff_ = false;
   lastAutoOffAttemptMs_ = 0;
   hasAutoOffAttempt_ = false;
   autoOffRetryCount_ = 0;
@@ -157,6 +161,12 @@ void AirtomicRuleEngine::notifyAutoOffTriggered(bool targetedAc, bool targetedLi
   lastAutoOffAttemptMs_ = timestampMs;
   verifyTargetAc_ = targetedAc;
   verifyTargetLight_ = targetedLight;
+  if (targetedAc) {
+    acVerifiedOff_ = false;
+  }
+  if (targetedLight) {
+    lightVerifiedOff_ = false;
+  }
   verification_ = VerificationStatus::PENDING;
   if (autoOffRetryCount_ < 255) {
     ++autoOffRetryCount_;
@@ -270,12 +280,38 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
 
       lastAcProba_ = airtomic_ml::predictAcOnProba(acFeat);
       if (acSampleCount_ == 1) {
-        // Immediate boot-time classification before hysteresis latches
+        // Immediate boot-time classification before hysteresis/debounce latches
         acOn_ = (lastAcProba_ >= 0.5f);
-      } else if (!acOn_ && lastAcProba_ >= cfg_.acProbaOnThreshold) {
-        acOn_ = true;
-      } else if (acOn_ && lastAcProba_ <= cfg_.acProbaOffThreshold) {
-        acOn_ = false;
+        acOnStreak_ = 0;
+        acOffStreak_ = 0;
+      } else if (!acOn_) {
+        acOffStreak_ = 0;
+        if (lastAcProba_ >= cfg_.acProbaOnThreshold) {
+          if (acOnStreak_ < 255) {
+            ++acOnStreak_;
+          }
+          const uint8_t reqOn = std::max<uint8_t>(1, cfg_.acOnDebounceSamples);
+          if (acOnStreak_ >= reqOn) {
+            acOn_ = true;
+            acOnStreak_ = 0;
+          }
+        } else {
+          acOnStreak_ = 0;
+        }
+      } else {
+        acOnStreak_ = 0;
+        if (lastAcProba_ <= cfg_.acProbaOffThreshold) {
+          if (acOffStreak_ < 255) {
+            ++acOffStreak_;
+          }
+          const uint8_t reqOff = std::max<uint8_t>(1, cfg_.acOffDebounceSamples);
+          if (acOffStreak_ >= reqOff) {
+            acOn_ = false;
+            acOffStreak_ = 0;
+          }
+        } else {
+          acOffStreak_ = 0;
+        }
       }
       return;
     }
@@ -446,6 +482,8 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
       verification_ = VerificationStatus::NONE;
       verifyTargetAc_ = false;
       verifyTargetLight_ = false;
+      acVerifiedOff_ = false;
+      lightVerifiedOff_ = false;
       autoOffRetryCount_ = 0;
     } else {
       if (verification_ == VerificationStatus::PENDING ||
@@ -466,8 +504,14 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
   }
 
   if (verification_ == VerificationStatus::PENDING && hasAutoOffAttempt_) {
-    const bool acCleared = !verifyTargetAc_ || !acOn_;
-    const bool lightCleared = !verifyTargetLight_ || !lightOn_;
+    if (verifyTargetAc_ && !acOn_) {
+      acVerifiedOff_ = true;
+    }
+    if (verifyTargetLight_ && !lightOn_) {
+      lightVerifiedOff_ = true;
+    }
+    const bool acCleared = !verifyTargetAc_ || acVerifiedOff_;
+    const bool lightCleared = !verifyTargetLight_ || lightVerifiedOff_;
     if (acCleared && lightCleared) {
       verification_ = VerificationStatus::VERIFIED_OFF;
     } else if (elapsedMs(nowMs, lastAutoOffAttemptMs_) >= cfg_.verifyWaitMs) {
@@ -503,8 +547,8 @@ void AirtomicRuleEngine::updateVerificationAndActions(const SensorInput &input, 
       !hasAutoOffAttempt_ || (elapsedMs(nowMs, lastAutoOffAttemptMs_) >= effectiveCooldownMs);
 
   if (!blockedByStatus && cooldownOk && confidentAbsentMs >= cfg_.absentConfirmMs) {
-    out.shouldTurnOffAc = acOn_;
-    out.shouldTurnOffLight = lightOn_;
+    out.shouldTurnOffAc = acOn_ && !acVerifiedOff_;
+    out.shouldTurnOffLight = lightOn_ && !lightVerifiedOff_;
   }
 }
 

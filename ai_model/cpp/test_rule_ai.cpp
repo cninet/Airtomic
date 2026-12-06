@@ -636,6 +636,161 @@ void testModel2HumidOffAndDryOnGeneralization() {
   }
 }
 
+// ============================================================================
+// 21. AC Consecutive-Sample Debounce Rejects Brief DHT Jitter & False Verify
+// ============================================================================
+void testAcDebounceRejectsBriefJitterAndFalseVerify() {
+  // Part A: Steady AC ON (20.5°C) with 2-packet warm DHT11 spike (below 4-sample off debounce)
+  // must stay acOn=true and must NOT prematurely mark PENDING verification as VERIFIED_OFF.
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    uint64_t t = 0;
+    for (int i = 0; i < 30; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 20.5f, 88.0f, 0, 0));
+      assert(d.acOn);
+    }
+    engine.update(makeSample(t, 1, 30.0f, 20.5f, 88.0f, 0, 0));
+    t += 5000;
+
+    uint64_t triggeredAt = 0;
+    for (; t <= 600000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 105.0f, 20.5f, 88.0f, 0, 0));
+      if (d.shouldTurnOffAc) {
+        triggeredAt = t;
+        engine.notifyAutoOffTriggered(true, false, t);
+        t += 5000;
+        break;
+      }
+    }
+    assert(triggeredAt > 0);
+
+    // 2 brief warm jitter packets (Model 2 p_on drops <= 0.40) then returns cold: must stay PENDING
+    bool sawLowProba = false;
+    for (int k = 0; k < 2; ++k, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 105.0f, 25.5f, 80.0f, 0, 0));
+      if (engine.lastAcProbability() <= 0.40f) {
+        sawLowProba = true;
+      }
+      assert(d.acOn);
+      assert(d.verification == VerificationStatus::PENDING);
+    }
+    assert(sawLowProba);
+
+    RoomDecision dBack = engine.update(makeSample(t, 0, 105.0f, 19.0f, 88.0f, 0, 0));
+    assert(dBack.acOn);
+    assert(dBack.verification == VerificationStatus::PENDING);
+  }
+
+  // Part B: Steady AC OFF (29°C) with 1-packet cool glitch (-2.5°C -> p_on > 0.75) stays OFF
+  {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    uint64_t t = 0;
+    for (int i = 0; i < 30; ++i, t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 29.0f, 55.0f, 0, 0));
+      assert(!d.acOn);
+    }
+    RoomDecision dGlitch = engine.update(makeSample(t, 1, 105.0f, 26.5f, 55.0f, 0, 0));
+    t += 5000;
+    assert(engine.lastAcProbability() >= 0.60f);
+    assert(!dGlitch.acOn);
+
+    for (int k = 0; k < 3; ++k, t += 5000) {
+      RoomDecision dBack = engine.update(makeSample(t, 1, 105.0f, 29.0f, 55.0f, 0, 0));
+      assert(!dBack.acOn);
+    }
+    assert(engine.lastAcProbability() < 0.60f);
+  }
+}
+
+// ============================================================================
+// 22. Per-Target VERIFIED_OFF Latch Prevents Double-Press Toggle Back ON
+// ============================================================================
+void testVerifiedOffLocksTargetAgainstDoublePress() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  uint64_t t = 0;
+  for (int i = 0; i < 6; ++i, t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 2050, 0));
+    assert(d.acOn && d.lightOn);
+  }
+
+  // Exit room with AC + Light ON
+  engine.update(makeSample(t, 1, 30.0f, 15.0f, 82.0f, 2050, 0));
+  t += 5000;
+
+  // Attempt #1: simulate only AC servo triggered (Light servo busy/deferred)
+  int acTriggers = 0;
+  int lightTriggers = 0;
+  uint64_t acOffAt = 0;
+  for (; t <= 120000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 105.0f, 15.0f, 82.0f, 2050, 0));
+    if (d.shouldTurnOffAc) {
+      ++acTriggers;
+      acOffAt = t;
+      assert(d.shouldTurnOffLight);
+      engine.notifyAutoOffTriggered(true, false, t);
+      t += 5000;
+      break;
+    }
+  }
+  assert(acTriggers == 1);
+
+  // AC warms up -> becomes VERIFIED_OFF (Light still ON, not yet triggered)
+  bool acVerified = false;
+  for (int i = 0; i < 8; ++i, t += 5000) {
+    const float dtSec = static_cast<float>(t - acOffAt) / 1000.0f;
+    const float temp = std::min(29.0f, 15.0f + dtSec * 0.25f);
+    const float hum = std::max(45.0f, 82.0f - dtSec * 0.60f);
+    RoomDecision d = engine.update(makeSample(t, 0, 105.0f, temp, hum, 2050, 0));
+    if (d.verification == VerificationStatus::VERIFIED_OFF) {
+      acVerified = true;
+    }
+    if (d.shouldTurnOffLight && lightTriggers == 0) {
+      ++lightTriggers;
+      assert(!d.shouldTurnOffAc);
+      engine.notifyAutoOffTriggered(false, true, t);
+    }
+  }
+  assert(acVerified);
+  // Light (which was NOT yet verified off) must still be triggered after cooldown
+  assert(lightTriggers == 1);
+
+  // Light turns OFF -> verified; now inject a sustained cold bounce past cooldown (acOn becomes true)
+  bool sawAcBounceOn = false;
+  for (int i = 0; i < 20; ++i, t += 5000) {
+    const float temp = (i >= 2) ? 14.0f : 29.0f;
+    const float hum = (i >= 2) ? 85.0f : 45.0f;
+    RoomDecision d = engine.update(makeSample(t, 0, 105.0f, temp, hum, 0, 0));
+    if (d.acOn) {
+      sawAcBounceOn = true;
+    }
+    // Critical safety invariant: AC was already VERIFIED_OFF in this absence -> NEVER press again!
+    assert(!d.shouldTurnOffAc);
+    assert(!d.shouldTurnOffLight);
+  }
+  assert(sawAcBounceOn);
+  assert(acTriggers == 1);
+
+  // Human returns (AWAKE) -> clears per-target verified-off latches
+  for (int i = 0; i < 6; ++i, t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 2050, 0));
+    assert(d.state == RoomState::AWAKE);
+    assert(d.verification == VerificationStatus::NONE);
+  }
+
+  // Next absence -> AC Auto-Off must fire normally again
+  engine.update(makeSample(t, 1, 30.0f, 15.0f, 82.0f, 2050, 0));
+  t += 5000;
+  bool firedAgainNextAbsence = false;
+  for (int i = 0; i < 25; ++i, t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 105.0f, 15.0f, 82.0f, 2050, 0));
+    if (d.shouldTurnOffAc && d.shouldTurnOffLight) {
+      firedAgainNextAbsence = true;
+      break;
+    }
+  }
+  assert(firedAgainNextAbsence);
+}
+
 } // namespace
 
 int main() {
@@ -659,7 +814,9 @@ int main() {
   testDhtTransientNanGlitchHoldsAcState();
   testAbsentDebounceSuppressesSinglePacketDoorPause();
   testModel2HumidOffAndDryOnGeneralization();
+  testAcDebounceRejectsBriefJitterAndFalseVerify();
+  testVerifiedOffLocksTargetAgainstDoublePress();
 
-  std::cout << "All 20 C++ Airtomic On-Device ML tests passed!\n";
+  std::cout << "All 22 C++ Airtomic On-Device ML tests passed!\n";
   return 0;
 }

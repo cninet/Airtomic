@@ -71,11 +71,13 @@ struct RuleAIConfig {
   float luxOnThreshold = 60.0f;
   float luxOffThreshold = 35.0f;
 
-  // AC detection: Model 2 (DHT11 Logistic Regression) with probability hysteresis;
-  // falls back to SW-420 vibration debounce only if DHT11 is disconnected (NaN).
+  // AC detection: Model 2 (DHT11 Logistic Regression) with probability hysteresis +
+  // consecutive-sample debounce; falls back to SW-420 vibration debounce only if DHT11 is NaN.
   bool useMlAcModel = airtomic_ml::kHasTrainedAcModel;
   float acProbaOnThreshold = 0.60f;
   float acProbaOffThreshold = 0.40f;
+  uint8_t acOnDebounceSamples = 3;     // Require 3 consecutive ticks >= onThreshold (~15s)
+  uint8_t acOffDebounceSamples = 4;    // Require 4 consecutive ticks <= offThreshold (~20s)
   uint8_t vibWindowSize = 4;           // Fallback sliding window size (4 * 5s = 20s)
   uint8_t vibOnMinHits = 2;            // Fallback minimum hits
   uint32_t acVibOffGraceMs = 15000;    // Fallback vib=0 grace
@@ -123,6 +125,8 @@ struct RuleAIConfig {
   // Fast timings for live demo / testing (without waiting 3+ minutes)
   static RuleAIConfig demoFast() {
     RuleAIConfig c;
+    c.acOnDebounceSamples = 3;
+    c.acOffDebounceSamples = 3;
     c.acVibOffGraceMs = 8000;
     c.tempTrendWindowMs = 30000;
     c.doorBootRecoveryWindowMs = 45000;
@@ -209,6 +213,8 @@ class AirtomicRuleEngine {
   bool acOn_ = false;
   bool lightOn_ = false;
   float lastAcProba_ = 0.0f;
+  uint8_t acOnStreak_ = 0;
+  uint8_t acOffStreak_ = 0;
 
   float tempHistory_[kAcHistCapacity] = {};
   float humHistory_[kAcHistCapacity] = {};
@@ -272,6 +278,8 @@ class AirtomicRuleEngine {
   VerificationStatus verification_ = VerificationStatus::NONE;
   bool verifyTargetAc_ = false;
   bool verifyTargetLight_ = false;
+  bool acVerifiedOff_ = false;
+  bool lightVerifiedOff_ = false;
   uint64_t lastAutoOffAttemptMs_ = 0;
   bool hasAutoOffAttempt_ = false;
   uint8_t autoOffRetryCount_ = 0;
