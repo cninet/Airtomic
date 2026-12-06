@@ -110,6 +110,7 @@ struct RuleAIConfig {
   // Safety gating & Auto-Off confirmation / verification
   float softmaxTemp = 2.0f;          // Retained for API compatibility
   float absentScoreMargin = 0.8f;    // Retained for API compatibility
+  uint8_t absentDebounceSamples = 2; // Require 2 consecutive ML ABSENT ticks (~10s) to avoid door-entry flicker
   float minAutoOffConf = 0.75f;      // Minimum ML ABSENT probability to arm alert/auto-off
   uint32_t alertDelayMs = 60000;     // Alert Discord after 60s of confident ABSENT + wasting energy
   uint32_t absentConfirmMs = 180000; // Auto-off Servo after 3 min of continuous confident ABSENT
@@ -260,6 +261,7 @@ class AirtomicRuleEngine {
   float smoothedRssi_ = -127.0f;
 
   // Temporal ABSENT & actuation verification (Safety Guard)
+  uint8_t consecutiveMlAbsent_ = 0;
   bool inAbsentState_ = false;
   uint64_t absentStartedMs_ = 0;
   bool inConfidentAbsent_ = false;

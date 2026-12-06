@@ -31,7 +31,7 @@ ai_model/
     ├── AirtomicMLModel.h        # Pure C++11/17 ML inference header (สร้างอัตโนมัติจาก Python)
     ├── AirtomicRuleAI.h         # Interface ที่ Gateway เรียกใช้ (คง signature เดิม 100%)
     ├── AirtomicRuleAI.cpp       # Feature extraction + เรียก AirtomicMLModel.h + Safety Guard
-    └── test_rule_ai.cpp         # Unit tests บน PC (17 เคส รวม numerical parity & edge cases)
+    └── test_rule_ai.cpp         # Unit tests บน PC (19 เคส รวม numerical parity & edge cases)
 ```
 
 ---
@@ -61,7 +61,7 @@ python ai_model\train_and_export.py --input "C:\CEDT\Y2T1\EM SYS\Project\0512202
 ```
 *(หรือระบุไฟล์จาก `prepare_ai_dataset.py` เช่น `--input tests\metrics\data\real\ai_training_dataset.csv`)*
 
-### 2. คอมไพล์และรัน C++ Unit Tests บน PC (17 เคส)
+### 2. คอมไพล์และรัน C++ Unit Tests บน PC (19 เคส)
 ```powershell
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iai_model\cpp ai_model\cpp\AirtomicRuleAI.cpp ai_model\cpp\test_rule_ai.cpp -o $env:TEMP\test_rule_ai.exe
 & $env:TEMP\test_rule_ai.exe

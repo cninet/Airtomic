@@ -541,6 +541,53 @@ void testLdrHysteresisRemoteOffAndHumanReturn() {
   }
 }
 
+// ============================================================================
+// 18. Transient DHT11 NaN Glitch Must Hold ML AC State (Never Flip OFF or False Verify)
+// ============================================================================
+void testDhtTransientNanGlitchHoldsAcState() {
+  AirtomicRuleEngine engine(RuleAIConfig::demoFast());
+  // Establish AC=ON via Model 2 (15°C, 82%RH, vib=0)
+  for (uint64_t t = 0; t <= 20000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 2050, 0));
+    assert(d.acOn);
+  }
+  // Exit door and arm Auto-Off -> verification enters PENDING
+  engine.update(makeSample(25000, 1, 30.0f, 15.0f, 82.0f, 2050, 0));
+  uint64_t triggeredAt = 0;
+  for (uint64_t t = 30000; t <= 120000; t += 5000) {
+    RoomDecision d = engine.update(makeSample(t, 0, 105.0f, 15.0f, 82.0f, 2050, 0));
+    if (d.shouldTurnOffAc) {
+      triggeredAt = t;
+      engine.notifyAutoOffTriggered(true, true, t);
+      break;
+    }
+  }
+  assert(triggeredAt > 0);
+
+  // Simulate 2-packet DHT11 NaN read glitch while AC is still ON (vib=0) and light turned OFF
+  for (uint64_t dt = 5000; dt <= 10000; dt += 5000) {
+    RoomDecision dGlitch = engine.update(makeSample(triggeredAt + dt, 0, 105.0f, NAN, NAN, 0, 0));
+    assert(dGlitch.acOn);
+    assert(dGlitch.verification == VerificationStatus::PENDING);
+  }
+}
+
+// ============================================================================
+// 19. 2-Sample ABSENT Debounce Suppresses Single-Packet Door-Entry Pause
+// ============================================================================
+void testAbsentDebounceSuppressesSinglePacketDoorPause() {
+  AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+  for (uint64_t t = 0; t <= 30000; t += 5000) {
+    engine.update(makeSample(t, 1, 105.0f, 15.0f, 82.0f, 2050));
+  }
+  // Door opens at 35s, person pauses 1 packet (40s, pir=0), then moves inside at 45s (pir=1)
+  engine.update(makeSample(35000, 1, 25.0f, 15.0f, 82.0f, 2050));
+  RoomDecision dPause1 = engine.update(makeSample(40000, 0, 105.0f, 15.0f, 82.0f, 2050));
+  assert(dPause1.state != RoomState::ABSENT);
+  RoomDecision dMoved = engine.update(makeSample(45000, 1, 105.0f, 15.0f, 82.0f, 2050));
+  assert(dMoved.state == RoomState::AWAKE);
+}
+
 } // namespace
 
 int main() {
@@ -561,7 +608,9 @@ int main() {
   testRetryCapAndResetOnReturn();
   testDemoFastAcWarmupNoDoublePress();
   testLdrHysteresisRemoteOffAndHumanReturn();
+  testDhtTransientNanGlitchHoldsAcState();
+  testAbsentDebounceSuppressesSinglePacketDoorPause();
 
-  std::cout << "All 17 C++ Airtomic On-Device ML tests passed!\n";
+  std::cout << "All 19 C++ Airtomic On-Device ML tests passed!\n";
   return 0;
 }

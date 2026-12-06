@@ -119,6 +119,7 @@ void AirtomicRuleEngine::reset() {
 
   smoothedRssi_ = -127.0f;
 
+  consecutiveMlAbsent_ = 0;
   inAbsentState_ = false;
   absentStartedMs_ = 0;
   inConfidentAbsent_ = false;
@@ -237,44 +238,51 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
 
   // 2. AC ON/OFF via Model 2 (On-Device Logistic Regression on DHT11 temp/hum + causal deltas)
   const bool dhtValid = std::isfinite(input.tempC) && std::isfinite(input.humPct);
-  if (cfg_.useMlAcModel && airtomic_ml::kHasTrainedAcModel && dhtValid) {
-    tempHistory_[acWriteIdx_] = input.tempC;
-    humHistory_[acWriteIdx_] = input.humPct;
-    acWriteIdx_ = static_cast<uint8_t>((acWriteIdx_ + 1) % kAcHistCapacity);
-    if (acSampleCount_ < kAcHistCapacity) {
-      ++acSampleCount_;
+  if (cfg_.useMlAcModel && airtomic_ml::kHasTrainedAcModel) {
+    if (dhtValid) {
+      tempHistory_[acWriteIdx_] = input.tempC;
+      humHistory_[acWriteIdx_] = input.humPct;
+      acWriteIdx_ = static_cast<uint8_t>((acWriteIdx_ + 1) % kAcHistCapacity);
+      if (acSampleCount_ < kAcHistCapacity) {
+        ++acSampleCount_;
+      }
+
+      if (!tempEmaInitialized_) {
+        tempEma30_ = input.tempC;
+        tempEmaInitialized_ = true;
+      } else {
+        tempEma30_ = airtomic_ml::kAcTempEmaAlpha * input.tempC +
+                     (1.0f - airtomic_ml::kAcTempEmaAlpha) * tempEma30_;
+      }
+
+      const float acFeat[airtomic_ml::kAcNumFeatures] = {
+          input.tempC,
+          input.humPct,
+          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag15),
+          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag30),
+          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag60),
+          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag120),
+          acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag30),
+          acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag60),
+          tempEma30_,
+      };
+
+      lastAcProba_ = airtomic_ml::predictAcOnProba(acFeat);
+      if (acSampleCount_ == 1) {
+        // Immediate boot-time classification before hysteresis latches
+        acOn_ = (lastAcProba_ >= 0.5f);
+      } else if (!acOn_ && lastAcProba_ >= cfg_.acProbaOnThreshold) {
+        acOn_ = true;
+      } else if (acOn_ && lastAcProba_ <= cfg_.acProbaOffThreshold) {
+        acOn_ = false;
+      }
+      return;
     }
 
-    if (!tempEmaInitialized_) {
-      tempEma30_ = input.tempC;
-      tempEmaInitialized_ = true;
-    } else {
-      tempEma30_ = airtomic_ml::kAcTempEmaAlpha * input.tempC +
-                   (1.0f - airtomic_ml::kAcTempEmaAlpha) * tempEma30_;
+    if (acSampleCount_ > 0) {
+      // Transient DHT11 read error (NaN): hold last known ML AC state instead of letting vib=0 wipe it.
+      return;
     }
-
-    const float acFeat[airtomic_ml::kAcNumFeatures] = {
-        input.tempC,
-        input.humPct,
-        acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag15),
-        acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag30),
-        acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag60),
-        acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag120),
-        acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag30),
-        acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag60),
-        tempEma30_,
-    };
-
-    lastAcProba_ = airtomic_ml::predictAcOnProba(acFeat);
-    if (acSampleCount_ == 1) {
-      // Immediate boot-time classification before hysteresis latches
-      acOn_ = (lastAcProba_ >= 0.5f);
-    } else if (!acOn_ && lastAcProba_ >= cfg_.acProbaOnThreshold) {
-      acOn_ = true;
-    } else if (acOn_ && lastAcProba_ <= cfg_.acProbaOffThreshold) {
-      acOn_ = false;
-    }
-    return;
   }
 
   // Fallback AC detection via debounced SW-420 vibration only when DHT11 is disconnected/NaN
@@ -548,6 +556,7 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
 
   // Hardware Safety Guard: HC-SR501 warm-up (first 60s) blocks ML ABSENT / Auto-Off
   if (!pirReady_ || input.pir < 0) {
+    consecutiveMlAbsent_ = 0;
     out.state = RoomState::AWAKE;
     out.confidence = 0.0f;
     out.scoreAwake = 1.0f;
@@ -606,8 +615,20 @@ RoomDecision AirtomicRuleEngine::update(const SensorInput &input) {
   out.scoreSleeping = proba[1];
   out.scoreAbsent = proba[2];
 
-  // Safety tie-breaker favors human presence (AWAKE > SLEEPING > ABSENT)
-  if (proba[2] > proba[0] && proba[2] > proba[1]) {
+  // Safety tie-breaker favors human presence (AWAKE > SLEEPING > ABSENT), with
+  // consecutive-sample debounce before entering ABSENT so a brief 5s pause while
+  // walking through the doorway does not trigger premature Discord leave alerts.
+  const bool rawAbsent = (proba[2] > proba[0]) && (proba[2] > proba[1]);
+  if (rawAbsent) {
+    if (consecutiveMlAbsent_ < 255) {
+      ++consecutiveMlAbsent_;
+    }
+  } else {
+    consecutiveMlAbsent_ = 0;
+  }
+
+  const uint8_t reqAbsent = std::max<uint8_t>(1, cfg_.absentDebounceSamples);
+  if (rawAbsent && consecutiveMlAbsent_ >= reqAbsent) {
     out.state = RoomState::ABSENT;
     out.confidence = proba[2];
   } else if (proba[1] > proba[0]) {
