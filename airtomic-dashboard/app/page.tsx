@@ -509,7 +509,7 @@ export default function AirtomicDashboard() {
                     ? (isServoTestMode ? 'กำลังรอ Gateway ทดสอบ Servo...' : 'กำลังรอ Gateway รับคำสั่งปิด...')
                     : acCooldownSec > 0
                       ? `Servo กำลังพัก (รออีก ${acCooldownSec} วิ)`
-                      : `สถานะ: ${data.ac === 'ON' ? 'เปิดอยู่ (ยืนยันจากแรงสั่น)' : 'ปิดแล้ว'}`}
+                      : `สถานะ: ${data.ac === 'ON' ? 'เปิดอยู่' : 'ปิดแล้ว'}`}
                 </p>
               </div>
               <button
