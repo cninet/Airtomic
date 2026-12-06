@@ -1,6 +1,6 @@
 # Airtomic On-Device ML Evaluation Report
 
-- **Generated:** `2026-12-06 18:30:56`
+- **Generated:** `2026-12-06 19:16:29`
 - **Dataset:** `05122026-06122026-1033-clean.csv` (9,079 rows, 12.62 hours)
 - **Status Class Distribution:** AWAKE: 2,124, SLEEPING: 6,520, ABSENT: 435
 - **Exported C++ Header:** `ai_model/cpp/AirtomicMLModel.h`
@@ -18,46 +18,46 @@
 
 | Model | Mean Acc | Mean Macro-F1 | Fold Breakdown | `SLEEP -> ABSENT` |
 | :--- | :---: | :---: | :--- | :---: |
-| Tiny MLP (8) [SELECTED] | 93.53% | 85.08% | F1: 95.8% (ABS 100.0%) / F2: 91.2% (ABS 73.3%) | 0.00% |
-| Logistic Regression | 93.82% | 83.26% | F1: 96.4% (ABS 100.0%) / F2: 91.3% (ABS 46.7%) | 0.00% |
-| Random Forest (15, d=5) | 90.85% | 68.72% | F1: 90.6% (ABS 14.0%) / F2: 91.1% (ABS 13.3%) | 0.00% |
-| Decision Tree (d=5) | 91.38% | 65.15% | F1: 90.9% (ABS 13.7%) / F2: 91.8% (ABS 6.7%) | 0.00% |
+| Tiny MLP (8) [SELECTED] | 93.15% | 84.59% | F1: 96.1% (ABS 100.0%) / F2: 90.2% (ABS 73.3%) | 0.00% |
+| Logistic Regression | 89.82% | 68.94% | F1: 88.4% (ABS 10.2%) / F2: 91.3% (ABS 46.7%) | 0.00% |
+| Random Forest (15, d=5) | 90.38% | 67.07% | F1: 89.6% (ABS 8.8%) / F2: 91.2% (ABS 13.3%) | 0.00% |
+| Decision Tree (d=5) | 90.79% | 63.40% | F1: 89.7% (ABS 8.6%) / F2: 91.8% (ABS 6.7%) | 0.00% |
 
 ### Selected Model 1 Detailed Classification Reports & Confusion Matrices
 
-#### Fold 1 (Train Early+MidAbsent -> Test Late+31mAbsent)
+#### Fold 1 (Chronological Forward: train 0..4479, test 4539..9079, purge=60)
 ```text
 precision    recall  f1-score   support
 
-       AWAKE     0.8501    0.8767    0.8632       673
-    SLEEPING     0.9888    0.9698    0.9792      3447
-      ABSENT     0.8939    1.0000    0.9440       379
+       AWAKE     0.8626    0.8767    0.8696       673
+    SLEEPING     0.9888    0.9727    0.9807      3447
+      ABSENT     0.9032    1.0000    0.9492       420
 
-    accuracy                         0.9584      4499
-   macro avg     0.9109    0.9488    0.9288      4499
-weighted avg     0.9600    0.9584    0.9589      4499
+    accuracy                         0.9610      4540
+   macro avg     0.9182    0.9498    0.9331      4540
+weighted avg     0.9622    0.9610    0.9613      4540
 
 Confusion Matrix (rows=True [AWAKE, SLEEPING, ABSENT], cols=Pred):
 [[ 590   38   45]
- [ 104 3343    0]
- [   0    0  379]]
+ [  94 3353    0]
+ [   0    0  420]]
 ```
 
-#### Fold 2 (Train 2ndHalf -> Test 1stHalf)
+#### Fold 2 (Chronological Reverse: train 4599..9079, test 0..4539, purge=60)
 ```text
 precision    recall  f1-score   support
 
-       AWAKE     0.8223    0.9249    0.8706      1451
-    SLEEPING     0.9680    0.9069    0.9365      3073
-      ABSENT     0.3929    0.7333    0.5116        15
+       AWAKE     0.7966    0.9311    0.8586      1451
+    SLEEPING     0.9712    0.8890    0.9283      3073
+      ABSENT     0.3667    0.7333    0.4889        15
 
-    accuracy                         0.9121      4539
-   macro avg     0.7277    0.8550    0.7729      4539
-weighted avg     0.9196    0.9121    0.9140      4539
+    accuracy                         0.9020      4539
+   macro avg     0.7115    0.8511    0.7586      4539
+weighted avg     0.9134    0.9020    0.9046      4539
 
 Confusion Matrix (rows=True [AWAKE, SLEEPING, ABSENT], cols=Pred):
-[[1342   92   17]
- [ 286 2787    0]
+[[1351   81   19]
+ [ 341 2732    0]
  [   4    0   11]]
 ```
 
@@ -75,13 +75,13 @@ Confusion Matrix (rows=True [AWAKE, SLEEPING, ABSENT], cols=Pred):
 | Model | Mean Acc | Mean Macro-F1 | Fold Breakdown |
 | :--- | :---: | :---: | :--- |
 | Logistic Regression [SELECTED] | 97.15% | 96.75% | F1: 97.0% (OFF 91.5%) / F2: 97.8% (OFF 91.5%) / F3: 96.7% (OFF 94.1%) |
-| Tiny MLP (12,6) | 96.37% | 95.54% | F1: 98.7% (OFF 96.6%) / F2: 93.7% (OFF 80.3%) / F3: 96.7% (OFF 94.1%) |
-| Random Forest (15, d=5) | 92.49% | 91.66% | F1: 97.3% (OFF 92.7%) / F2: 94.1% (OFF 81.7%) / F3: 86.1% (OFF 75.4%) |
+| Tiny MLP (12,6) | 96.10% | 95.09% | F1: 99.0% (OFF 97.4%) / F2: 92.6% (OFF 76.1%) / F3: 96.7% (OFF 94.1%) |
+| Random Forest (15, d=5) | 94.88% | 94.02% | F1: 96.9% (OFF 91.5%) / F2: 93.7% (OFF 83.1%) / F3: 94.1% (OFF 89.5%) |
 | Decision Tree (d=5) | 91.52% | 90.36% | F1: 97.3% (OFF 92.3%) / F2: 92.6% (OFF 73.2%) / F3: 84.6% (OFF 72.8%) |
 
 ### Selected Model 2 Detailed Classification Reports & Confusion Matrices
 
-#### AC Episode Fold 1 (Holdout rows 349..1051)
+#### AC Episode Fold 1 (Holdout rows 349..1051, purge=24)
 ```text
 precision    recall  f1-score   support
 
@@ -97,7 +97,7 @@ Confusion Matrix (rows=True [OFF, ON], cols=Pred):
  [  1 467]]
 ```
 
-#### AC Episode Fold 2 (Holdout rows 7920..8191)
+#### AC Episode Fold 2 (Holdout rows 7920..8191, purge=24)
 ```text
 precision    recall  f1-score   support
 
@@ -113,7 +113,7 @@ Confusion Matrix (rows=True [OFF, ON], cols=Pred):
  [  0 200]]
 ```
 
-#### AC Episode Fold 3 (Holdout rows 8389..9079)
+#### AC Episode Fold 3 (Holdout rows 8389..9079, purge=24)
 ```text
 precision    recall  f1-score   support
 

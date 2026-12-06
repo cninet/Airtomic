@@ -1,3 +1,4 @@
+#define AIRTOMIC_ML_INCLUDE_PARITY
 #include "AirtomicRuleAI.h"
 
 #include <cassert>
@@ -26,40 +27,30 @@ SensorInput makeSample(uint64_t tMs, int8_t pir, float distCm, float tempC, floa
 }
 
 // ============================================================================
-// 1. Pure ML Header Numerical Parity with Python scikit-learn
+// 1. Pure ML Header Numerical Parity with Python scikit-learn (Auto-Synced)
 // ============================================================================
 void testMlHeaderNumericalParity() {
   using namespace airtomic_ml;
-  const float sIn[3][kStatusNumFeatures] = {
-      {0.0000f, 2.2632f, 0.0000f, 0.0000f, 0.1000f, 0.0000f, 0.0001f},
-      {0.0000f, 3.7136f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f},
-      {0.0000f, 3.7136f, 0.0000f, 0.0000f, 0.0000f, 1.0000f, 0.0007f},
-  };
-  const float sRef[3][kStatusNumClasses] = {
-      {0.91705f, 0.08036f, 0.00259f},
-      {0.01491f, 0.98226f, 0.00283f},
-      {0.00245f, 0.00242f, 0.99513f},
-  };
-  for (int i = 0; i < 3; ++i) {
+  assert(parity::kStatusCount > 0);
+  for (int i = 0; i < parity::kStatusCount; ++i) {
     float p[kStatusNumClasses] = {};
-    predictRoomStateProba(sIn[i], p);
-    float sum = p[0] + p[1] + p[2];
+    predictRoomStateProba(parity::kStatusIn[i], p);
+    const float sum = p[0] + p[1] + p[2];
     assert(std::fabs(sum - 1.0f) < 1e-4f);
     for (int c = 0; c < kStatusNumClasses; ++c) {
-      assert(std::fabs(p[c] - sRef[i][c]) < 5e-4f);
+      assert(std::fabs(p[c] - parity::kStatusProba[i][c]) < 5e-5f);
     }
-    assert(predictRoomState(sIn[i]) == static_cast<uint8_t>(i));
+    float conf = 0.0f;
+    assert(predictRoomState(parity::kStatusIn[i], &conf) == parity::kStatusClass[i]);
+    assert(std::fabs(conf - parity::kStatusProba[i][parity::kStatusClass[i]]) < 5e-5f);
   }
 
-  const float aIn[3][kAcNumFeatures] = {
-      {22.400f, 0.000f, 0.000f, 0.000f, 0.000f, 0.000f},
-      {16.649f, -0.050f, 0.179f, -0.546f, -0.984f, 1.922f},
-      {31.457f, 0.012f, 0.025f, 0.147f, -0.167f, 0.846f},
-  };
-  const float aRef[3] = {0.88579f, 0.99939f, 0.01218f};
-  for (int i = 0; i < 3; ++i) {
-    const float pOn = predictAcOnProba(aIn[i]);
-    assert(std::fabs(pOn - aRef[i]) < 5e-4f);
+  if (kHasTrainedAcModel) {
+    assert(parity::kAcCount > 0);
+    for (int i = 0; i < parity::kAcCount; ++i) {
+      const float pOn = predictAcOnProba(parity::kAcIn[i]);
+      assert(std::fabs(pOn - parity::kAcProba[i]) < 5e-5f);
+    }
   }
 }
 

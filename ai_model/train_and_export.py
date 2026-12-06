@@ -158,11 +158,21 @@ def load_dataset(csv_path: Path) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing required columns in {csv_path}: {missing}")
 
-    # Sort chronologically & drop invalid rows
+    # Normalize node_id when present (multi-node CSVs from prepare_ai_dataset.py --node ALL)
+    if "node_id" in df.columns:
+        df["node_id"] = df["node_id"].fillna("SN01").astype(str).str.strip()
+        df.loc[df["node_id"] == "", "node_id"] = "SN01"
+
+    # Sort chronologically (per node when multi-node) & drop invalid rows
     df["timestamp_ms"] = pd.to_numeric(df["timestamp_ms"], errors="coerce")
     df = df.dropna(subset=["timestamp_ms", "Real_Status"]).copy()
     df["timestamp_ms"] = df["timestamp_ms"].astype(np.int64)
-    sort_cols = ["timestamp_ms", "packet_seq"] if "packet_seq" in df.columns else ["timestamp_ms"]
+    sort_cols: List[str] = []
+    if "node_id" in df.columns:
+        sort_cols.append("node_id")
+    sort_cols.append("timestamp_ms")
+    if "packet_seq" in df.columns:
+        sort_cols.append("packet_seq")
     df = df.sort_values(sort_cols).reset_index(drop=True)
 
     # Clean labels
@@ -187,19 +197,27 @@ def load_dataset(csv_path: Path) -> pd.DataFrame:
 
 
 # =============================================================================
-# 2. Strictly Causal, ESP32-Identical Feature Engineering
+# 2. Strictly Causal, ESP32-Identical Feature Engineering (Per-Node Safe)
 # =============================================================================
-def extract_status_features(df: pd.DataFrame) -> np.ndarray:
-    """
-    Computes the 7 PIR + Doorway features using exact causal state transitions
-    matching C++ `AirtomicRuleEngine` (zero future leakage, O(1) memory).
-    """
-    n = len(df)
-    ts = df["timestamp_ms"].to_numpy(dtype=np.int64)
-    pir = df["pir_motion"].fillna(0).to_numpy(dtype=np.int32)
-    dist = df["door_distance_cm"].fillna(-1.0).to_numpy(dtype=np.float64)
+def _iter_node_index_groups(df: pd.DataFrame) -> List[np.ndarray]:
+    """Returns per-node row index arrays so multi-node CSVs never mix sensor state."""
+    if "node_id" not in df.columns or df["node_id"].nunique() <= 1:
+        return [np.arange(len(df), dtype=np.int64)]
+    groups: List[np.ndarray] = []
+    for _, grp_idx in df.groupby("node_id", sort=False).groups.items():
+        groups.append(np.asarray(grp_idx, dtype=np.int64))
+    return groups
 
+
+def _extract_status_features_series(
+    ts: np.ndarray,
+    pir: np.ndarray,
+    dist: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Single-node causal extraction matching C++ `AirtomicRuleEngine`."""
+    n = len(ts)
     feats = np.zeros((n, len(STATUS_FEATURE_NAMES)), dtype=np.float32)
+    valid = np.zeros(n, dtype=bool)
 
     door_baseline = -1.0
     door_init: List[float] = []
@@ -223,6 +241,16 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
     grace_ms = int(round(DOOR_EXIT_GRACE_SEC * 1000.0))
     ajar_ms = int(round(DOOR_AJAR_TIMEOUT_SEC * 1000.0))
     gap_reset_ms = int(round(SENSOR_GAP_RESET_SEC * 1000.0))
+
+    def ring_mean(window: int) -> float:
+        cnt = min(pir_ring_count, window)
+        if cnt == 0:
+            return 0.0
+        total = 0
+        for k in range(cnt):
+            idx = (pir_ring_idx - 1 - k) % PIR_WIN_LONG
+            total += int(pir_ring[idx])
+        return total / float(cnt)
 
     for i in range(n):
         now_ms = int(ts[i])
@@ -255,45 +283,35 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
 
         door_open_too_long = door_dev and ((now_ms - door_dev_start_ms) >= ajar_ms)
 
-        # --- PIR motion tracker ---
+        # --- PIR motion tracker (matches C++ warm-up/invalid guard: pir < 0 bypasses Model 1) ---
+        if p_raw < 0:
+            pir_ready = False
+            continue
+
+        valid[i] = True
         p_bin = 1 if p_raw == 1 else 0
-        if p_raw >= 0:
-            if not pir_ready:
-                pir_ready = True
-                pir_ready_ms = now_ms
-            if has_last_valid_pir and (now_ms - last_valid_pir_ms) >= gap_reset_ms:
-                pir_ring[:] = 0
-                pir_ring_idx = 0
-                pir_ring_count = 0
-            has_last_valid_pir = True
-            last_valid_pir_ms = now_ms
-            if p_bin == 1:
-                has_ever_motion = True
-                last_motion_ms = now_ms
-                if (not has_door_event) or ((now_ms - last_door_ms) > grace_ms):
-                    motion_after_door = True
+        if not pir_ready:
+            pir_ready = True
+            pir_ready_ms = now_ms
+        if has_last_valid_pir and (now_ms - last_valid_pir_ms) >= gap_reset_ms:
+            pir_ring[:] = 0
+            pir_ring_idx = 0
+            pir_ring_count = 0
+        has_last_valid_pir = True
+        last_valid_pir_ms = now_ms
+        if p_bin == 1:
+            has_ever_motion = True
+            last_motion_ms = now_ms
+            if (not has_door_event) or ((now_ms - last_door_ms) > grace_ms):
+                motion_after_door = True
 
-            pir_ring[pir_ring_idx] = p_bin
-            pir_ring_idx = (pir_ring_idx + 1) % PIR_WIN_LONG
-            if pir_ring_count < PIR_WIN_LONG:
-                pir_ring_count += 1
+        pir_ring[pir_ring_idx] = p_bin
+        pir_ring_idx = (pir_ring_idx + 1) % PIR_WIN_LONG
+        if pir_ring_count < PIR_WIN_LONG:
+            pir_ring_count += 1
 
-        # Compute trailing PIR rates from circular buffer (matches C++ exactly)
-        def ring_mean(window: int) -> float:
-            cnt = min(pir_ring_count, window)
-            if cnt == 0:
-                return 0.0
-            total = 0
-            for k in range(cnt):
-                idx = (pir_ring_idx - 1 - k) % PIR_WIN_LONG
-                total += int(pir_ring[idx])
-            return total / float(cnt)
-
-        if pir_ready:
-            ref_ms = last_motion_ms if has_ever_motion else pir_ready_ms
-            sec_since_pir = max(0.0, (now_ms - ref_ms) / 1000.0)
-        else:
-            sec_since_pir = 0.0
+        ref_ms = last_motion_ms if has_ever_motion else pir_ready_ms
+        sec_since_pir = max(0.0, (now_ms - ref_ms) / 1000.0)
 
         idle_ratio = min(sec_since_pir / STILL_TRANSITION_SEC, IDLE_RATIO_CAP)
         log_idle_ratio = math.log1p(idle_ratio * 10.0)
@@ -314,23 +332,38 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
         feats[i, 5] = 1.0 if unconfirmed_exit else 0.0
         feats[i, 6] = float(door_delta_norm)
 
-    return feats
+    return feats, valid
 
 
-def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+def extract_status_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Computes the 6 humidity-level-invariant DHT11 causal features using fixed
-    EMA ring buffers matching C++ `AirtomicRuleEngine` bit-for-bit:
-      [temp_ema30s, temp_ema_d15s, temp_ema_d30s, temp_ema_d60s, temp_ema_d120s, hum_ema_d120s]
-    Omits raw `hum_pct` level and collinear raw `temp_c` so steady-state AC
-    classification generalizes across both humid and dry ambient rooms.
-    Returns (features[n, 6], valid_mask[n]).
+    Computes the 7 PIR + Doorway features per node using exact causal state
+    transitions matching C++ `AirtomicRuleEngine` (zero future leakage, O(1) memory).
+    Rows with invalid/warm-up PIR (`NaN` or `< 0`) are marked `valid=False` so
+    Model 1 is never trained or evaluated on warm-up packets bypassed in C++.
+    Returns (features[n, 7], valid_mask[n]).
     """
     n = len(df)
     ts = df["timestamp_ms"].to_numpy(dtype=np.int64)
-    temp = df["temperature_c"].to_numpy(dtype=np.float64)
-    hum = df["humidity_pct"].to_numpy(dtype=np.float64)
+    pir = df["pir_motion"].fillna(-1).to_numpy(dtype=np.int32)
+    dist = df["door_distance_cm"].fillna(-1.0).to_numpy(dtype=np.float64)
 
+    feats = np.zeros((n, len(STATUS_FEATURE_NAMES)), dtype=np.float32)
+    valid = np.zeros(n, dtype=bool)
+    for idxs in _iter_node_index_groups(df):
+        sub_feats, sub_valid = _extract_status_features_series(ts[idxs], pir[idxs], dist[idxs])
+        feats[idxs] = sub_feats
+        valid[idxs] = sub_valid
+    return feats, valid
+
+
+def _extract_ac_features_series(
+    ts: np.ndarray,
+    temp: np.ndarray,
+    hum: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Single-node causal AC feature extraction matching C++ `AirtomicRuleEngine`."""
+    n = len(ts)
     feats = np.zeros((n, len(AC_FEATURE_NAMES)), dtype=np.float32)
     valid = np.zeros(n, dtype=bool)
 
@@ -388,70 +421,212 @@ def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     return feats, valid
 
 
-# =============================================================================
-# 3. Episode / Time-Based Split Helpers (Zero Temporal Data Leakage)
-# =============================================================================
-def build_status_splits(y_status: np.ndarray) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Builds leak-free chronological / episode-based train-test folds ensuring
-    every fold's train & test sets contain all 3 classes whenever possible.
+    Computes the 6 humidity-level-invariant DHT11 causal features per node using
+    fixed EMA ring buffers matching C++ `AirtomicRuleEngine` bit-for-bit:
+      [temp_ema30s, temp_ema_d15s, temp_ema_d30s, temp_ema_d60s, temp_ema_d120s, hum_ema_d120s]
+    Omits raw `hum_pct` level and collinear raw `temp_c` so steady-state AC
+    classification generalizes across both humid and dry ambient rooms.
+    Returns (features[n, 6], valid_mask[n]).
+    """
+    n = len(df)
+    ts = df["timestamp_ms"].to_numpy(dtype=np.int64)
+    temp = df["temperature_c"].to_numpy(dtype=np.float64)
+    hum = df["humidity_pct"].to_numpy(dtype=np.float64)
+
+    feats = np.zeros((n, len(AC_FEATURE_NAMES)), dtype=np.float32)
+    valid = np.zeros(n, dtype=bool)
+    for idxs in _iter_node_index_groups(df):
+        sub_feats, sub_valid = _extract_ac_features_series(ts[idxs], temp[idxs], hum[idxs])
+        feats[idxs] = sub_feats
+        valid[idxs] = sub_valid
+    return feats, valid
+
+
+# =============================================================================
+# 3. Episode / Time-Based Split Helpers (Purged, Zero Temporal Data Leakage)
+# =============================================================================
+def _contiguous_blocks(
+    mask: np.ndarray,
+    groups: Optional[np.ndarray] = None,
+) -> List[Tuple[int, int]]:
+    """Returns half-open [start, end) contiguous spans where `mask` is True within each group."""
+    n = len(mask)
+    if n == 0:
+        return []
+    boundaries = mask[1:] != mask[:-1]
+    if groups is not None:
+        boundaries = boundaries | (groups[1:] != groups[:-1])
+    changes = np.flatnonzero(boundaries) + 1
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [n]))
+    return [(int(s), int(e)) for s, e in zip(starts, ends) if bool(mask[s])]
+
+
+def _node_spans(n: int, groups: Optional[np.ndarray] = None) -> List[Tuple[int, int]]:
+    """Returns half-open [start, end) spans for each contiguous node group."""
+    if n == 0:
+        return []
+    if groups is None:
+        return [(0, n)]
+    changes = np.flatnonzero(groups[1:] != groups[:-1]) + 1
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [n]))
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def build_status_splits(
+    y_status: np.ndarray,
+    groups: Optional[np.ndarray] = None,
+    purge: int = PIR_WIN_LONG,
+) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+    """
+    Builds leak-free chronological / episode-based train-test folds with a
+    boundary purge gap (`>= PIR_WIN_LONG` samples when dataset size allows) so
+    rolling PIR windows never overlap between train and test.
     """
     n = len(y_status)
-    # Find contiguous blocks of ABSENT (class 2)
-    abs_mask = y_status == 2
-    blk_ids = (abs_mask != np.roll(abs_mask, 1)).cumsum()
-    blk_ids[0] = 0
-    absent_ranges: List[Tuple[int, int]] = []
-    for bid in np.unique(blk_ids[abs_mask]):
-        idxs = np.where(blk_ids == bid)[0]
-        absent_ranges.append((int(idxs[0]), int(idxs[-1]) + 1))
-
-    mid = n // 2
+    eff_purge = purge if n >= purge * 6 else max(0, n // 10)
     splits: List[Tuple[str, np.ndarray, np.ndarray]] = []
 
-    if len(absent_ranges) >= 3:
-        # Hold out last major ABSENT episode + 2nd half of recording; train on 1st half + middle ABSENT episode
-        s_mid, e_mid = absent_ranges[1]
-        tr1 = np.unique(np.concatenate([np.arange(0, mid), np.arange(s_mid, e_mid)]))
-        te1 = np.setdiff1d(np.arange(n), tr1)
-        splits.append(("Fold 1 (Train Early+MidAbsent -> Test Late+31mAbsent)", tr1, te1))
+    # Multi-node datasets: prefer Leave-One-Node-Out when every fold has all 3 train classes
+    if groups is not None:
+        uniq_nodes = list(dict.fromkeys(groups.tolist()))
+        if len(uniq_nodes) >= 2:
+            node_splits: List[Tuple[str, np.ndarray, np.ndarray]] = []
+            for node in uniq_nodes:
+                te = np.flatnonzero(groups == node)
+                tr = np.flatnonzero(groups != node)
+                if len(np.unique(y_status[tr])) == 3 and len(np.unique(y_status[te])) >= 2:
+                    node_splits.append((f"Leave-Node-Out ({node})", tr, te))
+            if len(node_splits) >= 2:
+                return node_splits
 
-        # Reverse chronological fold
-        tr2 = np.arange(mid, n)
+    mid = n // 2
+    # Primary: strictly chronological purged 2-fold (no mid-test episode splicing)
+    tr1_end = mid - eff_purge
+    tr2_start = mid + eff_purge
+    if tr1_end > 0 and tr2_start < n:
+        tr1 = np.arange(0, tr1_end)
+        te1 = np.arange(mid, n)
+        tr2 = np.arange(tr2_start, n)
         te2 = np.arange(0, mid)
-        splits.append(("Fold 2 (Train 2ndHalf -> Test 1stHalf)", tr2, te2))
-    else:
-        # Generic 70/30 chronological split fallback
-        cut = int(n * 0.70)
-        splits.append(("Chronological 70/30 Split", np.arange(0, cut), np.arange(cut, n)))
 
+        if len(np.unique(y_status[tr1])) == 3 and len(np.unique(y_status[tr2])) == 3:
+            splits.append(
+                (
+                    f"Fold 1 (Chronological Forward: train 0..{tr1_end}, test {mid}..{n}, purge={eff_purge})",
+                    tr1,
+                    te1,
+                )
+            )
+            splits.append(
+                (
+                    f"Fold 2 (Chronological Reverse: train {tr2_start}..{n}, test 0..{mid}, purge={eff_purge})",
+                    tr2,
+                    te2,
+                )
+            )
+            return splits
+
+    # Fallback when half-split misses ABSENT on one side: cut chronologically after first ABSENT block
+    absent_ranges = _contiguous_blocks(y_status == 2, groups=groups)
+    if len(absent_ranges) >= 2:
+        cut_tr_end = absent_ranges[0][1]
+        cut_te_start = cut_tr_end + eff_purge
+        if cut_tr_end > 0 and cut_te_start < n:
+            tr_fwd = np.arange(0, cut_tr_end)
+            te_fwd = np.arange(cut_te_start, n)
+            if len(np.unique(y_status[tr_fwd])) == 3:
+                splits.append(
+                    (
+                        f"Fold 1 (Chronological Post-Ep1: train 0..{cut_tr_end}, test {cut_te_start}..{n}, purge={eff_purge})",
+                        tr_fwd,
+                        te_fwd,
+                    )
+                )
+        rev_tr_start = absent_ranges[-1][0]
+        rev_te_purged_end = rev_tr_start - eff_purge
+        if rev_te_purged_end > 0 and rev_tr_start < n:
+            tr_rev = np.arange(rev_tr_start, n)
+            te_rev = np.arange(0, rev_te_purged_end)
+            if len(np.unique(y_status[tr_rev])) == 3:
+                splits.append(
+                    (
+                        f"Fold 2 (Chronological Pre-LastEp: train {rev_tr_start}..{n}, test 0..{rev_te_purged_end}, purge={eff_purge})",
+                        tr_rev,
+                        te_rev,
+                    )
+                )
+        if splits:
+            return splits
+
+    # Generic chronological 70/30 purged fallback
+    cut = int(n * 0.70)
+    tr_end = max(1, cut - eff_purge)
+    splits.append(
+        (
+            f"Chronological 70/30 Split (train 0..{tr_end}, test {cut}..{n}, purge={eff_purge})",
+            np.arange(0, tr_end),
+            np.arange(cut, n),
+        )
+    )
     return splits
 
 
-def build_ac_splits(y_ac: np.ndarray) -> List[Tuple[str, np.ndarray, np.ndarray]]:
-    """Builds leave-one-OFF-episode-out holdout folds for AC evaluation."""
+def build_ac_splits(
+    y_ac: np.ndarray,
+    groups: Optional[np.ndarray] = None,
+    purge: int = AC_LAG_120S,
+) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+    """
+    Builds leave-one-OFF-episode-out holdout folds for AC evaluation with a
+    boundary purge gap (`>= AC_LAG_120S`) so 120s EMA lag features never leak
+    across train/test boundaries.
+    """
     n = len(y_ac)
-    changes = np.where(y_ac != np.roll(y_ac, 1))[0]
-    starts = [0] + [int(c) for c in changes if c > 0]
-    ends = starts[1:] + [n]
-
-    off_blocks = [(s, e) for s, e in zip(starts, ends) if y_ac[s] == 0 and (e - s) >= 10]
+    eff_purge = purge if n >= purge * 6 else max(0, n // 10)
+    off_blocks = [
+        (s, e)
+        for s, e in _contiguous_blocks(y_ac == 0, groups=groups)
+        if (e - s) >= 10
+    ]
+    spans = _node_spans(n, groups=groups)
     splits: List[Tuple[str, np.ndarray, np.ndarray]] = []
 
     if len(off_blocks) >= 2:
         for k, (s, e) in enumerate(off_blocks, start=1):
-            # Include surrounding ON context around each OFF episode so test has both ON and OFF
+            # Stay within the episode's own node span when adding ON context & purge embargo
+            g_s, g_e = next((ns, ne) for ns, ne in spans if ns <= s < ne)
             pad = min(300, max(100, (e - s)))
-            te_start = max(0, s - pad)
-            te_end = min(n, e + pad)
+            te_start = max(g_s, s - pad)
+            te_end = min(g_e, e + pad)
             te = np.arange(te_start, te_end)
-            tr = np.setdiff1d(np.arange(n), te)
-            if len(np.unique(y_ac[tr])) == 2 and len(np.unique(y_ac[te])) == 2:
-                splits.append((f"AC Episode Fold {k} (Holdout rows {te_start}..{te_end})", tr, te))
+
+            tr_mask = np.ones(n, dtype=bool)
+            tr_mask[max(g_s, te_start - eff_purge) : min(g_e, te_end + eff_purge)] = False
+            tr = np.flatnonzero(tr_mask)
+
+            if len(tr) > 0 and len(np.unique(y_ac[tr])) == 2 and len(np.unique(y_ac[te])) == 2:
+                splits.append(
+                    (
+                        f"AC Episode Fold {k} (Holdout rows {te_start}..{te_end}, purge={eff_purge})",
+                        tr,
+                        te,
+                    )
+                )
 
     if not splits:
         cut = int(n * 0.70)
-        splits.append(("AC Chronological 70/30", np.arange(0, cut), np.arange(cut, n)))
+        tr_end = max(1, cut - eff_purge)
+        splits.append(
+            (
+                f"AC Chronological 70/30 (train 0..{tr_end}, test {cut}..{n}, purge={eff_purge})",
+                np.arange(0, tr_end),
+                np.arange(cut, n),
+            )
+        )
 
     return splits
 
@@ -593,16 +768,25 @@ def benchmark_ac_models(
     splits: List[Tuple[str, np.ndarray, np.ndarray]],
 ) -> Tuple[List[str], Dict[str, List[EvalResult]]]:
     candidates = {
-        "Logistic Regression [SELECTED]": lambda cw: make_ac_logreg(class_weight=cw),
-        "Tiny MLP (12,6)": lambda cw: Pipeline([
-            ("scaler", StandardScaler()),
-            ("clf", MLPClassifier(hidden_layer_sizes=(12, 6), alpha=0.05, max_iter=500, random_state=42)),
-        ]),
-        "Random Forest (15, d=5)": lambda cw: RandomForestClassifier(
-            n_estimators=15, max_depth=5, class_weight=cw, random_state=42
+        "Logistic Regression [SELECTED]": (lambda cw: make_ac_logreg(class_weight=cw), False),
+        "Tiny MLP (12,6)": (
+            lambda cw: Pipeline([
+                ("scaler", StandardScaler()),
+                ("clf", MLPClassifier(hidden_layer_sizes=(12, 6), alpha=0.05, max_iter=500, random_state=42)),
+            ]),
+            True,
         ),
-        "Decision Tree (d=5)": lambda cw: DecisionTreeClassifier(
-            max_depth=5, class_weight=cw, random_state=42
+        "Random Forest (15, d=5)": (
+            lambda cw: RandomForestClassifier(
+                n_estimators=15, max_depth=5, class_weight=cw, random_state=42
+            ),
+            False,
+        ),
+        "Decision Tree (d=5)": (
+            lambda cw: DecisionTreeClassifier(
+                max_depth=5, class_weight=cw, random_state=42
+            ),
+            False,
         ),
     }
 
@@ -612,9 +796,13 @@ def benchmark_ac_models(
     for fold_name, tr, te in splits:
         lines.append(f"\n--- Model 2 (AC State) | {fold_name} (train={len(tr):,}, test={len(te):,}) ---")
         fold_cw = compute_capped_ac_class_weight(y[tr])
-        for mname, factory in candidates.items():
+        fold_sw = np.where(y[tr] == 0, fold_cw[0], fold_cw[1])
+        for mname, (factory, use_sw) in candidates.items():
             clf = factory(fold_cw)
-            clf.fit(X[tr], y[tr])
+            if use_sw:
+                clf.fit(X[tr], y[tr], clf__sample_weight=fold_sw)
+            else:
+                clf.fit(X[tr], y[tr])
             pred = clf.predict(X[te])
             acc = accuracy_score(y[te], pred)
             mf1 = f1_score(y[te], pred, average="macro", zero_division=0)
@@ -670,7 +858,7 @@ def export_cpp_header(
     ac_pipe: Optional[Pipeline],
     source_name: str,
     n_rows: int,
-    status_parity_samples: List[Tuple[np.ndarray, np.ndarray]],
+    status_parity_samples: List[Tuple[np.ndarray, np.ndarray, int]],
     ac_parity_samples: List[Tuple[np.ndarray, float]],
 ) -> Tuple[int, int]:
     """Generates standalone, zero-dependency C++11/17 header `AirtomicMLModel.h`."""
@@ -709,15 +897,42 @@ def export_cpp_header(
     total_bytes = (status_params + ac_params) * 4
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # Build numerical parity comment block for C++ unit test verification
-    parity_lines = ["// Reference Python predictions (for C++ numerical parity checks):"]
-    for idx, (feat, proba) in enumerate(status_parity_samples):
-        f_str = ", ".join(f"{v:.4f}" for v in feat)
-        p_str = ", ".join(f"{v:.5f}" for v in proba)
-        parity_lines.append(f"//   Status[{idx}] in=[{f_str}] -> proba=[{p_str}]")
-    for idx, (feat, proba) in enumerate(ac_parity_samples):
-        f_str = ", ".join(f"{v:.3f}" for v in feat)
-        parity_lines.append(f"//   AC[{idx}]     in=[{f_str}] -> p_on={proba:.5f}")
+    # Build opt-in C++ parity reference vectors (compiled only in PC unit tests via
+    # `#define AIRTOMIC_ML_INCLUDE_PARITY`, so ESP32 Gateway Flash overhead is 0 bytes).
+    st_parity_count = len(status_parity_samples)
+    if st_parity_count > 0:
+        st_in_arr = np.vstack([feat for feat, _, _ in status_parity_samples]).astype(np.float32)
+        st_pr_arr = np.vstack([proba for _, proba, _ in status_parity_samples]).astype(np.float32)
+        st_cls_vals = ", ".join(str(int(cls_id)) for _, _, cls_id in status_parity_samples)
+    else:
+        st_in_arr = np.zeros((1, len(STATUS_FEATURE_NAMES)), dtype=np.float32)
+        st_pr_arr = np.zeros((1, 3), dtype=np.float32)
+        st_cls_vals = "0"
+
+    ac_parity_count = len(ac_parity_samples)
+    if ac_parity_count > 0:
+        ac_in_arr = np.vstack([feat for feat, _ in ac_parity_samples]).astype(np.float32)
+        ac_pr_arr = np.asarray([p for _, p in ac_parity_samples], dtype=np.float32)
+    else:
+        ac_in_arr = np.zeros((1, len(AC_FEATURE_NAMES)), dtype=np.float32)
+        ac_pr_arr = np.zeros((1,), dtype=np.float32)
+
+    parity_block = f"""// Reference Python predictions for automatic C++ numerical parity tests.
+// Define AIRTOMIC_ML_INCLUDE_PARITY before including this header (PC tests only; 0 B on ESP32).
+#ifdef AIRTOMIC_ML_INCLUDE_PARITY
+namespace parity {{
+static constexpr int kStatusCount = {st_parity_count};
+{fmt_2d_array("kStatusIn", st_in_arr)}
+{fmt_2d_array("kStatusProba", st_pr_arr)}
+static constexpr uint8_t kStatusClass[{st_in_arr.shape[0]}] = {{
+    {st_cls_vals}
+}};
+
+static constexpr int kAcCount = {ac_parity_count};
+{fmt_2d_array("kAcIn", ac_in_arr)}
+{fmt_1d_array("kAcProba", ac_pr_arr)}
+}}  // namespace parity
+#endif  // AIRTOMIC_ML_INCLUDE_PARITY"""
 
     code = f"""#pragma once
 // ============================================================================
@@ -881,7 +1096,7 @@ inline bool predictAcOn(const float rawFeatures[kAcNumFeatures], float threshold
   return predictAcOnProba(rawFeatures) >= threshold;
 }}
 
-{chr(10).join(parity_lines)}
+{parity_block}
 
 }}  // namespace airtomic_ml
 """
@@ -950,8 +1165,9 @@ def run_sanity_checks(status_pipe: Pipeline, ac_pipe: Optional[Pipeline]) -> Lis
             ("Cold dry AC ON (18C, 60%RH)",               [18.0,  0.0,  0.0,  0.0,  0.0,  0.0], "ON"),
         ]
         ac_pass = int(signs_ok)
+        on_col = list(ac_lr.classes_).index(1)
         for desc, feat, exp in ac_cases:
-            p_on = float(ac_pipe.predict_proba(np.array([feat], dtype=np.float32))[0, 1])
+            p_on = float(ac_pipe.predict_proba(np.array([feat], dtype=np.float32))[0, on_col])
             pred_lbl = "ON" if p_on >= 0.5 else "OFF"
             ok = pred_lbl == exp
             ac_pass += int(ok)
@@ -964,10 +1180,23 @@ def run_sanity_checks(status_pipe: Pipeline, ac_pipe: Optional[Pipeline]) -> Lis
     return lines
 
 
+def _dataset_duration_hours(df: pd.DataFrame) -> float:
+    if len(df) < 2:
+        return 0.0
+    if "node_id" in df.columns and df["node_id"].nunique() > 1:
+        return sum(
+            max(0.0, float(g["timestamp_ms"].iloc[-1] - g["timestamp_ms"].iloc[0]) / 3_600_000.0)
+            for _, g in df.groupby("node_id", sort=False)
+        )
+    return max(0.0, float(df["timestamp_ms"].iloc[-1] - df["timestamp_ms"].iloc[0]) / 3_600_000.0)
+
+
 def write_evaluation_report(
     report_path: Path,
     csv_path: Path,
     df: pd.DataFrame,
+    y_status: np.ndarray,
+    y_ac: Optional[np.ndarray],
     status_results: Dict[str, List[EvalResult]],
     ac_results: Optional[Dict[str, List[EvalResult]]],
     status_splits: List[Tuple[str, np.ndarray, np.ndarray]],
@@ -976,9 +1205,9 @@ def write_evaluation_report(
     status_params: int,
     ac_params: int,
 ) -> None:
-    counts_status = df["status_id"].value_counts().sort_index().to_dict()
+    counts_status = {k: int(np.sum(y_status == k)) for k in (0, 1, 2)}
     status_dist = ", ".join(f"{STATUS_LABELS[k]}: {counts_status.get(k, 0):,}" for k in (0, 1, 2))
-    dur_hr = (df["timestamp_ms"].iloc[-1] - df["timestamp_ms"].iloc[0]) / 3_600_000.0
+    dur_hr = _dataset_duration_hours(df)
 
     md: List[str] = [
         "# Airtomic On-Device ML Evaluation Report",
@@ -1025,8 +1254,8 @@ def write_evaluation_report(
             "```",
         ])
 
-    if ac_results is not None:
-        counts_ac = df["ac_id"].dropna().astype(int).value_counts().to_dict()
+    if ac_results is not None and y_ac is not None:
+        counts_ac = {0: int(np.sum(y_ac == 0)), 1: int(np.sum(y_ac == 1))}
         md.extend([
             "",
             "---",
@@ -1121,13 +1350,28 @@ def main() -> int:
     args = parse_args()
     print(f"Loading dataset: {args.input}")
     df = load_dataset(args.input)
-    dur_hr = (df["timestamp_ms"].iloc[-1] - df["timestamp_ms"].iloc[0]) / 3_600_000.0
-    print(f"Loaded {len(df):,} rows spanning {dur_hr:.2f} hours.")
+    dur_hr = _dataset_duration_hours(df)
+    n_nodes = df["node_id"].nunique() if "node_id" in df.columns else 1
+    print(f"Loaded {len(df):,} rows across {n_nodes} node(s) spanning {dur_hr:.2f} hours.")
 
-    # ---- Model 1: Room Status ----
-    X_status = extract_status_features(df)
-    y_status = df["status_id"].to_numpy(dtype=np.int32)
-    status_splits = build_status_splits(y_status)
+    # ---- Model 1: Room Status (exclude PIR warm-up/invalid rows, matching C++) ----
+    X_status_all, status_valid = extract_status_features(df)
+    n_skipped_pir = int(np.sum(~status_valid))
+    if n_skipped_pir > 0:
+        print(f"[Info] Excluded {n_skipped_pir:,} PIR warm-up/invalid rows (pir < 0 or NaN) from Model 1.")
+    X_status = X_status_all[status_valid]
+    y_status = df.loc[status_valid, "status_id"].to_numpy(dtype=np.int32)
+    status_groups = df.loc[status_valid, "node_id"].to_numpy() if "node_id" in df.columns else None
+
+    present_classes = set(np.unique(y_status).tolist())
+    missing_classes = [STATUS_LABELS[c] for c in (0, 1, 2) if c not in present_classes]
+    if missing_classes:
+        raise ValueError(
+            f"Model 1 requires all 3 status classes {STATUS_LABELS}; missing {missing_classes} "
+            f"after filtering invalid PIR rows."
+        )
+
+    status_splits = build_status_splits(y_status, groups=status_groups)
     st_lines, st_results = benchmark_status_models(X_status, y_status, status_splits)
     print("\n".join(st_lines))
 
@@ -1140,47 +1384,62 @@ def main() -> int:
     # Fit final deployment Model 1 on full dataset
     final_status_pipe = fit_status_mlp(make_status_mlp(), X_status, y_status)
 
-    # ---- Model 2: AC State (if Real_AC column with both ON & OFF is present) ----
+    # ---- Model 2: AC State (train on all rows with valid DHT11 & labeled Real_AC) ----
     ac_pipe: Optional[Pipeline] = None
     ac_results: Optional[Dict[str, List[EvalResult]]] = None
     ac_splits: List[Tuple[str, np.ndarray, np.ndarray]] = []
     ac_parity_samples: List[Tuple[np.ndarray, float]] = []
+    y_ac_used: Optional[np.ndarray] = None
 
-    has_ac_labels = (
+    has_ac_cols = (
         "ac_id" in df.columns
         and "temperature_c" in df.columns
         and "humidity_pct" in df.columns
-        and df["ac_id"].notna().all()
-        and df["ac_id"].nunique() >= 2
+        and df["ac_id"].notna().any()
     )
-    if has_ac_labels:
+    if has_ac_cols:
         X_ac_all, ac_valid = extract_ac_features(df)
-        X_ac = X_ac_all[ac_valid]
-        y_ac = df.loc[ac_valid, "ac_id"].to_numpy(dtype=np.int32)
-        ac_splits = build_ac_splits(y_ac)
-        ac_lines, ac_results = benchmark_ac_models(X_ac, y_ac, ac_splits)
-        print("\n".join(ac_lines))
+        ac_mask = ac_valid & df["ac_id"].notna().to_numpy()
+        n_missing_ac = int(np.sum(ac_valid & df["ac_id"].isna().to_numpy()))
+        if n_missing_ac > 0:
+            print(f"[Info] Filtered out {n_missing_ac:,} rows with unlabeled Real_AC; training Model 2 on {int(np.sum(ac_mask)):,} labeled rows.")
+        X_ac = X_ac_all[ac_mask]
+        y_ac = df.loc[ac_mask, "ac_id"].to_numpy(dtype=np.int32)
+        ac_groups = df.loc[ac_mask, "node_id"].to_numpy() if "node_id" in df.columns else None
 
-        ac_cw = compute_capped_ac_class_weight(y_ac)
-        ac_pipe = make_ac_logreg(class_weight=ac_cw)
-        ac_pipe.fit(X_ac, y_ac)
+        if len(y_ac) > 0 and len(np.unique(y_ac)) >= 2:
+            y_ac_used = y_ac
+            ac_splits = build_ac_splits(y_ac, groups=ac_groups)
+            ac_lines, ac_results = benchmark_ac_models(X_ac, y_ac, ac_splits)
+            print("\n".join(ac_lines))
 
-        # Pick 3 representative rows for C++ numerical parity checks
-        for idx in (0, len(X_ac) // 2, len(X_ac) - 1):
-            p_on = float(ac_pipe.predict_proba(X_ac[idx : idx + 1])[0, 1])
-            ac_parity_samples.append((X_ac[idx], p_on))
+            ac_cw = compute_capped_ac_class_weight(y_ac)
+            ac_pipe = make_ac_logreg(class_weight=ac_cw)
+            ac_pipe.fit(X_ac, y_ac)
+
+            # Pick up to 3 representative rows for C++ numerical parity checks
+            on_col = list(ac_pipe.named_steps["clf"].classes_).index(1)
+            rep_indices = list(dict.fromkeys([0, len(X_ac) // 2, len(X_ac) - 1]))
+            for idx in rep_indices:
+                p_on = float(ac_pipe.predict_proba(X_ac[idx : idx + 1])[0, on_col])
+                ac_parity_samples.append((X_ac[idx], p_on))
+        else:
+            print("\n[Info] Labeled Real_AC rows contain fewer than 2 classes; skipping Model 2 (AC).")
     else:
-        print("\n[Info] Real_AC labels unavailable or single-class; skipping Model 2 (AC).")
+        print("\n[Info] Real_AC labels unavailable; skipping Model 2 (AC).")
 
     # Pick 3 representative rows (one per class) for Status C++ numerical parity checks
-    status_parity_samples: List[Tuple[np.ndarray, np.ndarray]] = []
+    status_parity_samples: List[Tuple[np.ndarray, np.ndarray, int]] = []
     cls_order = [list(final_status_pipe.named_steps["clf"].classes_).index(c) for c in (0, 1, 2)]
+    all_st_proba = final_status_pipe.predict_proba(X_status)[:, cls_order]
+    all_st_pred = np.argmax(all_st_proba, axis=1)
     for cls_id in (0, 1, 2):
-        matches = np.where(y_status == cls_id)[0]
+        correct_matches = np.where((y_status == cls_id) & (all_st_pred == cls_id))[0]
+        matches = correct_matches if len(correct_matches) > 0 else np.where(y_status == cls_id)[0]
         if len(matches) > 0:
             idx = int(matches[len(matches) // 2])
-            proba = final_status_pipe.predict_proba(X_status[idx : idx + 1])[0][cls_order]
-            status_parity_samples.append((X_status[idx], proba))
+            proba = all_st_proba[idx]
+            status_parity_samples.append((X_status[idx], proba, int(all_st_pred[idx])))
 
     # Sanity checks
     sanity_lines = run_sanity_checks(final_status_pipe, ac_pipe)
@@ -1200,6 +1459,8 @@ def main() -> int:
         report_path=args.out_report,
         csv_path=args.input,
         df=df,
+        y_status=y_status,
+        y_ac=y_ac_used,
         status_results=st_results,
         ac_results=ac_results,
         status_splits=status_splits,
