@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "AirtomicMLModel.h"
+
 namespace airtomic_ai {
 
 enum class RoomState : uint8_t {
@@ -26,6 +28,7 @@ enum class VerificationStatus : uint8_t {
   FAILED_MAX_RETRIES = 4,
 };
 
+// Purely informational diagnostic flags for Serial/test observability (NOT used for ML classification).
 enum RuleFlag : uint32_t {
   RULE_NONE = 0,
   RULE_PIR_WARMUP = 1u << 0,
@@ -50,61 +53,67 @@ struct SensorInput {
   uint64_t timestampMs = 0;       // Monotonic ms (e.g. esp_timer_get_time() / 1000ULL)
   float tempC = NAN;              // DHT11/DHT22 °C, NAN if invalid
   float humPct = NAN;             // DHT11/DHT22 %RH, NAN if invalid
-  int8_t vib = -1;                // SW-420/KY-002: 1=vibration, 0=none, -1=invalid
+  int8_t vib = -1;                // SW-420/KY-002: 1=vibration, 0=none, -1=invalid (fallback only)
   float distCm = -1.0f;           // HC-SR04 distance in cm, <0 if no echo/invalid
   int8_t pir = -1;                // HC-SR501: -1=warmup/invalid, 0=idle, 1=motion
   int16_t lightRaw = -1;          // LDR ADC 0..4095, -1 if unavailable
   float lux = -1.0f;              // BH1750 lux >= 0, <0 if unavailable
-  bool bleScannerEnabled = false; // True when Gateway BLE scanner is active
-  int16_t rssi = -127;            // BLE RSSI dBm (-100..-20 valid; <= -127 not detected)
+  bool bleScannerEnabled = false; // Deprecated (kept for API compatibility; BLE disabled)
+  int16_t rssi = -127;            // Deprecated (kept for API compatibility)
 };
 
 struct RuleAIConfig {
-  // Light detection (supports either BH1750 lux or LDR lightRaw)
+  // Light detection (calibrated hysteresis from real room LDR data: OFF=0, ON=1231..2425)
   // NOTE: Set true if using an active-low LDR module such as KY-018 (bright -> low ADC).
   bool lightInverted = false;
-  int16_t lightRawOnThreshold = 1500;
-  int16_t lightRawOffThreshold = 1000;
+  int16_t lightRawOnThreshold = 1000;
+  int16_t lightRawOffThreshold = 400;
   float luxOnThreshold = 60.0f;
   float luxOffThreshold = 35.0f;
 
-  // AC detection via debounced SW-420/KY-002 vibration (+ multi-minute DHT cooling trend)
-  uint8_t vibWindowSize = 4;           // Sliding window size (4 * 5s = 20s)
-  uint8_t vibOnMinHits = 2;            // Minimum 1s inside window to turn AC -> ON
-  uint32_t acVibOffGraceMs = 15000;    // Continuous vib=0 time before AC -> OFF
-  uint32_t tempTrendWindowMs = 120000; // Window for DHT cooling trend check (2 min)
+  // AC detection: Model 2 (DHT11 Logistic Regression) with probability hysteresis;
+  // falls back to SW-420 vibration debounce only if DHT11 is disconnected (NaN).
+  bool useMlAcModel = airtomic_ml::kHasTrainedAcModel;
+  float acProbaOnThreshold = 0.60f;
+  float acProbaOffThreshold = 0.40f;
+  uint8_t vibWindowSize = 4;           // Fallback sliding window size (4 * 5s = 20s)
+  uint8_t vibOnMinHits = 2;            // Fallback minimum hits
+  uint32_t acVibOffGraceMs = 15000;    // Fallback vib=0 grace
+  uint32_t tempTrendWindowMs = 120000; // Diagnostic cooling trend window (2 min)
 
-  // HC-SR04 doorway baseline & event detection
+  // HC-SR04 doorway baseline & event detection (aligned with AirtomicMLModel.h)
   DoorTriggerMode doorTriggerMode = DoorTriggerMode::SHORTER_ONLY;
-  float doorBaselineCm = -1.0f;             // <=0 enables auto-calibration from steady readings
-  float doorMaxAutoBaselineCm = 160.0f;     // Cap upward boot recovery to realistic doorway width
-  uint32_t doorBootRecoveryWindowMs = 60000; // Allow upward baseline recovery only right after boot
-  float doorTriggerDeltaCm = 20.0f;         // Delta from baseline indicating doorway crossing/open
-  float doorNoiseMarginCm = 8.0f;           // Stable margin for slow baseline EMA adaptation
-  uint32_t doorExitGraceMs = 15000;         // Post-door grace for trailing PIR hold time
-  uint32_t doorAjarTimeoutMs = 120000;
+  float doorBaselineCm = -1.0f;                                   // <=0 enables auto-calibration
+  float doorMaxAutoBaselineCm = 160.0f;                           // Cap upward boot recovery
+  uint32_t doorBootRecoveryWindowMs = 60000;                      // Post-boot recovery window
+  float doorTriggerDeltaCm = airtomic_ml::kDoorTriggerDeltaCm;    // 30 cm (rejects night echo noise)
+  float doorNoiseMarginCm = airtomic_ml::kDoorNoiseMarginCm;      // 8 cm EMA deadband
+  uint32_t doorExitGraceMs =
+      static_cast<uint32_t>(airtomic_ml::kDoorExitGraceSec * 1000.0f);   // 15s
+  uint32_t doorAjarTimeoutMs =
+      static_cast<uint32_t>(airtomic_ml::kDoorAjarTimeoutSec * 1000.0f); // 120s
 
-  // BLE RSSI filtering (used only when bleScannerEnabled == true)
+  // Legacy BLE fields retained for backward API compatibility (unused by ML models)
   float bleEmaAlpha = 0.4f;
   int16_t blePresentThresholdDbm = -82;
   int16_t bleAbsentThresholdDbm = -92;
   uint32_t bleLostTimeoutMs = 45000;
 
-  // Temporal human-presence windows
-  uint32_t awakeHoldMs = 60000;           // PIR=1 keeps AWAKE strongly supported
-  uint32_t stillTransitionMs = 180000;    // 3 min: transition zone before prolonged stillness
-  uint32_t noDoorLongIdleMs = 900000;     // 15 min idle with no door event seen since boot
-  uint32_t darkAbsentAfterDoorMs = 90000; // Dark room + unconfirmed door exit confirmation window
+  // Temporal scaling & human light-toggle tracking
+  uint32_t awakeHoldMs = 60000;
+  uint32_t stillTransitionMs =
+      static_cast<uint32_t>(airtomic_ml::kStillTransitionSec * 1000.0f); // 180s (scales log_idle_ratio)
+  uint32_t noDoorLongIdleMs = 900000;
+  uint32_t darkAbsentAfterDoorMs = 90000;
   uint32_t lightHumanToggleWindowMs = 45000;
 
-  // Softmax confidence & ABSENT confirmation / safety gating
-  float softmaxTemp = 2.0f;
-  float absentScoreMargin = 0.8f;    // Require clear lead over AWAKE/SLEEPING to declare ABSENT
-  float minAutoOffConf = 0.75f;
-  uint32_t alertDelayMs = 60000;     // Alert LINE/Discord after 60s of confident ABSENT + wasting energy
+  // Safety gating & Auto-Off confirmation / verification
+  float softmaxTemp = 2.0f;          // Retained for API compatibility
+  float absentScoreMargin = 0.8f;    // Retained for API compatibility
+  float minAutoOffConf = 0.75f;      // Minimum ML ABSENT probability to arm alert/auto-off
+  uint32_t alertDelayMs = 60000;     // Alert Discord after 60s of confident ABSENT + wasting energy
   uint32_t absentConfirmMs = 180000; // Auto-off Servo after 3 min of continuous confident ABSENT
-  // Must exceed (AC spin-down time + 5s packet latch + acVibOffGraceMs) to avoid toggling AC back ON!
-  uint32_t verifyWaitMs = 40000;
+  uint32_t verifyWaitMs = 45000;     // Wait for vent warming / light off before checking verification
   uint32_t autoOffCooldownMs = 60000;
   uint8_t maxAutoOffRetries = 2;
 
@@ -134,7 +143,7 @@ struct RuleAIConfig {
 
 struct RoomDecision {
   RoomState state = RoomState::AWAKE;
-  float confidence = 0.0f; // 0.0 .. 0.99
+  float confidence = 0.0f; // 0.0 .. 0.99 (winning class ML probability)
   bool acOn = false;
   bool lightOn = false;
   bool wastingEnergy = false;
@@ -145,9 +154,9 @@ struct RoomDecision {
   VerificationStatus verification = VerificationStatus::NONE;
 
   uint32_t absentDurationMs = 0;
-  float scoreAwake = 0.0f;
-  float scoreSleeping = 0.0f;
-  float scoreAbsent = 0.0f;
+  float scoreAwake = 0.0f;    // ML P(AWAKE)
+  float scoreSleeping = 0.0f; // ML P(SLEEPING)
+  float scoreAbsent = 0.0f;   // ML P(ABSENT)
   float doorBaselineCm = -1.0f;
   float smoothedRssi = -127.0f;
   uint32_t activeRules = RULE_NONE;
@@ -159,6 +168,7 @@ const char *verificationStatusToString(VerificationStatus status);
 class AirtomicRuleEngine {
  public:
   static constexpr uint8_t kMaxVibHistory = 16;
+  static constexpr uint8_t kAcHistCapacity = airtomic_ml::kAcLag120 + 1;
 
   explicit AirtomicRuleEngine(const RuleAIConfig &config = RuleAIConfig::roomDefault());
 
@@ -170,13 +180,15 @@ class AirtomicRuleEngine {
   // Maintain one AirtomicRuleEngine instance per node_id (SN01, SN02, SN03...).
   RoomDecision update(const SensorInput &input);
 
-  // Inform the AI when the Gateway itself triggered an AUTO-OFF servo press, so the resulting
-  // light/AC change is not mistaken for a human toggling the switch, and start verification.
+  // Inform the engine when Gateway triggered an AUTO-OFF servo press, starting verification.
   void notifyAutoOffTriggered(bool targetedAc, bool targetedLight, uint64_t timestampMs);
 
-  // Inform the AI when a MANUAL/REMOTE OFF command from the Dashboard (/cmd/<node_id>) was
+  // Inform the engine when a MANUAL/REMOTE OFF command from the Dashboard (/cmd/<node_id>) was
   // executed, suppressing false RULE_LIGHT_HUMAN_TOGGLED without consuming auto-off retries.
   void notifyRemoteOffTriggered(bool targetedAc, bool targetedLight, uint64_t timestampMs);
+
+  // Latest Model 2 probability P(AC == ON) for diagnostics/testing.
+  float lastAcProbability() const { return lastAcProba_; }
 
  private:
   void updateAppliances(const SensorInput &input);
@@ -185,13 +197,25 @@ class AirtomicRuleEngine {
   void updateMotion(const SensorInput &input);
   void updateVerificationAndActions(const SensorInput &input, RoomDecision &out);
 
+  float pirRingMean(uint8_t window) const;
+  float acRingLagDiff(const float ring[kAcHistCapacity], float curVal, uint8_t lag) const;
+
   RuleAIConfig cfg_;
   bool initialized_ = false;
   uint64_t firstSeenMs_ = 0;
 
-  // Appliance states
+  // Appliance states (Light hysteresis + Model 2 DHT11 AC ML + SW-420 fallback)
   bool acOn_ = false;
   bool lightOn_ = false;
+  float lastAcProba_ = 0.0f;
+
+  float tempHistory_[kAcHistCapacity] = {};
+  float humHistory_[kAcHistCapacity] = {};
+  uint8_t acWriteIdx_ = 0;
+  uint8_t acSampleCount_ = 0;
+  bool tempEmaInitialized_ = false;
+  float tempEma30_ = 25.0f;
+
   uint8_t vibHistory_[kMaxVibHistory] = {};
   uint8_t vibWriteIdx_ = 0;
   uint8_t vibSampleCount_ = 0;
@@ -210,14 +234,18 @@ class AirtomicRuleEngine {
   bool suppressLightToggleValid_ = false;
   uint64_t suppressLightToggleStartMs_ = 0;
 
-  // PIR motion tracking
+  // PIR motion tracking + causal sliding window for Model 1 (Status)
   bool hasEverSeenMotion_ = false;
   uint64_t lastMotionMs_ = 0;
   bool pirReady_ = false;
   uint64_t pirReadyAtMs_ = 0;
+  uint8_t pirHistory_[airtomic_ml::kPirWinLong] = {};
+  uint8_t pirWriteIdx_ = 0;
+  uint8_t pirSampleCount_ = 0;
 
   // Doorway (HC-SR04) tracking
   float doorBaselineCm_ = -1.0f;
+  float lastDoorDropCm_ = 0.0f;
   uint8_t doorInitCount_ = 0;
   float doorInitSamples_[3] = {};
   uint8_t doorHigherCount_ = 0;
@@ -228,15 +256,10 @@ class AirtomicRuleEngine {
   uint64_t lastDoorEventMs_ = 0;
   bool motionConfirmedAfterDoor_ = true; // Safe default until an unconfirmed door event occurs
 
-  // BLE tracking
-  bool hasBleReading_ = false;
-  bool hasSeenBleNear_ = false;
+  // Deprecated BLE fields (kept for API compatibility)
   float smoothedRssi_ = -127.0f;
-  uint64_t lastBleSeenNearMs_ = 0;
-  uint64_t bleEnabledSinceMs_ = 0;
-  bool bleWasEnabled_ = false;
 
-  // Temporal ABSENT & actuation verification
+  // Temporal ABSENT & actuation verification (Safety Guard)
   bool inAbsentState_ = false;
   uint64_t absentStartedMs_ = 0;
   bool inConfidentAbsent_ = false;
