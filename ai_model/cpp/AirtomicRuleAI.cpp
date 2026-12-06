@@ -75,6 +75,7 @@ void AirtomicRuleEngine::reset() {
   acSampleCount_ = 0;
   tempEmaInitialized_ = false;
   tempEma30_ = 25.0f;
+  humEma30_ = 50.0f;
 
   std::fill(vibHistory_, vibHistory_ + kMaxVibHistory, 0);
   vibWriteIdx_ = 0;
@@ -236,35 +237,35 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
     }
   }
 
-  // 2. AC ON/OFF via Model 2 (On-Device Logistic Regression on DHT11 temp/hum + causal deltas)
+  // 2. AC ON/OFF via Model 2 (On-Device Logistic Regression on DHT11 temp EMA + causal deltas)
   const bool dhtValid = std::isfinite(input.tempC) && std::isfinite(input.humPct);
   if (cfg_.useMlAcModel && airtomic_ml::kHasTrainedAcModel) {
     if (dhtValid) {
-      tempHistory_[acWriteIdx_] = input.tempC;
-      humHistory_[acWriteIdx_] = input.humPct;
+      if (!tempEmaInitialized_) {
+        tempEma30_ = input.tempC;
+        humEma30_ = input.humPct;
+        tempEmaInitialized_ = true;
+      } else {
+        tempEma30_ = airtomic_ml::kAcTempEmaAlpha * input.tempC +
+                     (1.0f - airtomic_ml::kAcTempEmaAlpha) * tempEma30_;
+        humEma30_ = airtomic_ml::kAcTempEmaAlpha * input.humPct +
+                    (1.0f - airtomic_ml::kAcTempEmaAlpha) * humEma30_;
+      }
+
+      tempHistory_[acWriteIdx_] = tempEma30_;
+      humHistory_[acWriteIdx_] = humEma30_;
       acWriteIdx_ = static_cast<uint8_t>((acWriteIdx_ + 1) % kAcHistCapacity);
       if (acSampleCount_ < kAcHistCapacity) {
         ++acSampleCount_;
       }
 
-      if (!tempEmaInitialized_) {
-        tempEma30_ = input.tempC;
-        tempEmaInitialized_ = true;
-      } else {
-        tempEma30_ = airtomic_ml::kAcTempEmaAlpha * input.tempC +
-                     (1.0f - airtomic_ml::kAcTempEmaAlpha) * tempEma30_;
-      }
-
       const float acFeat[airtomic_ml::kAcNumFeatures] = {
-          input.tempC,
-          input.humPct,
-          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag15),
-          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag30),
-          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag60),
-          acRingLagDiff(tempHistory_, input.tempC, airtomic_ml::kAcLag120),
-          acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag30),
-          acRingLagDiff(humHistory_, input.humPct, airtomic_ml::kAcLag60),
           tempEma30_,
+          acRingLagDiff(tempHistory_, tempEma30_, airtomic_ml::kAcLag15),
+          acRingLagDiff(tempHistory_, tempEma30_, airtomic_ml::kAcLag30),
+          acRingLagDiff(tempHistory_, tempEma30_, airtomic_ml::kAcLag60),
+          acRingLagDiff(tempHistory_, tempEma30_, airtomic_ml::kAcLag120),
+          acRingLagDiff(humHistory_, humEma30_, airtomic_ml::kAcLag120),
       };
 
       lastAcProba_ = airtomic_ml::predictAcOnProba(acFeat);

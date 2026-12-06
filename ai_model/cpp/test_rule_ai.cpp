@@ -52,11 +52,11 @@ void testMlHeaderNumericalParity() {
   }
 
   const float aIn[3][kAcNumFeatures] = {
-      {22.400f, 73.000f, 0.000f, 0.000f, 0.000f, 0.000f, 0.000f, 0.000f, 22.400f},
-      {16.400f, 81.000f, -0.500f, -0.100f, -0.400f, -0.800f, 2.000f, 3.000f, 16.649f},
-      {31.400f, 41.000f, 0.300f, 0.100f, -0.100f, -0.400f, 1.000f, 1.000f, 31.457f},
+      {22.400f, 0.000f, 0.000f, 0.000f, 0.000f, 0.000f},
+      {16.649f, -0.050f, 0.179f, -0.546f, -0.984f, 1.922f},
+      {31.457f, 0.012f, 0.025f, 0.147f, -0.167f, 0.846f},
   };
-  const float aRef[3] = {0.97810f, 0.99934f, 0.00041f};
+  const float aRef[3] = {0.88579f, 0.99939f, 0.01218f};
   for (int i = 0; i < 3; ++i) {
     const float pOn = predictAcOnProba(aIn[i]);
     assert(std::fabs(pOn - aRef[i]) < 5e-4f);
@@ -588,6 +588,54 @@ void testAbsentDebounceSuppressesSinglePacketDoorPause() {
   assert(dMoved.state == RoomState::AWAKE);
 }
 
+// ============================================================================
+// 20. Model 2 Physical Signs & Ambient-RH Generalization (Humid BKK OFF / Dry ON)
+// ============================================================================
+void testModel2HumidOffAndDryOnGeneralization() {
+  // Temperature EMA & all temperature-delta weights must be strictly negative (colder -> AC ON);
+  // 120s humidity delta weight must be non-negative (wet-coil/cooling RH rise -> AC ON).
+  for (int i = 0; i < 5; ++i) {
+    assert(airtomic_ml::kAcWeights[i] < 0.0f);
+  }
+  assert(airtomic_ml::kAcWeights[5] >= 0.0f);
+
+  // Humid Bangkok AC-OFF rooms (must NEVER be misclassified as AC ON or trigger Auto-Off)
+  const float humidOffCases[4][2] = {
+      {30.0f, 65.0f},
+      {28.0f, 75.0f},
+      {27.0f, 80.0f},
+      {33.0f, 70.0f},
+  };
+  for (const auto &c : humidOffCases) {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    for (uint64_t t = 0; t <= 120000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, c[0], c[1], 0, 0));
+      assert(!d.acOn);
+    }
+    // Exit room -> must stay acOn=false and never press AC toggle button
+    engine.update(makeSample(125000, 1, 30.0f, c[0], c[1], 0, 0));
+    for (uint64_t t = 130000; t <= 420000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 0, 105.0f, c[0], c[1], 0, 0));
+      assert(!d.acOn);
+      assert(!d.shouldTurnOffAc);
+    }
+  }
+
+  // Dry air-conditioned / demo rooms (must be classified as AC ON even at lower RH)
+  const float dryOnCases[3][2] = {
+      {20.0f, 55.0f},
+      {22.0f, 50.0f},
+      {18.0f, 60.0f},
+  };
+  for (const auto &c : dryOnCases) {
+    AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
+    for (uint64_t t = 0; t <= 120000; t += 5000) {
+      RoomDecision d = engine.update(makeSample(t, 1, 105.0f, c[0], c[1], 2050, 0));
+      assert(d.acOn);
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -610,7 +658,8 @@ int main() {
   testLdrHysteresisRemoteOffAndHumanReturn();
   testDhtTransientNanGlitchHoldsAcState();
   testAbsentDebounceSuppressesSinglePacketDoorPause();
+  testModel2HumidOffAndDryOnGeneralization();
 
-  std::cout << "All 19 C++ Airtomic On-Device ML tests passed!\n";
+  std::cout << "All 20 C++ Airtomic On-Device ML tests passed!\n";
   return 0;
 }

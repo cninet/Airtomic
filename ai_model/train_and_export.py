@@ -14,10 +14,13 @@ header-only C++11/17 inference module (`ai_model/cpp/AirtomicMLModel.h`):
        AC and Light so all Status x AC x Light combinations work automatically).
 
   2. Model 2 — AC State Classifier (`OFF`, `ON`):
-     - Architecture: Binary Logistic Regression (9 -> 1, Sigmoid) with
-       StandardScaler normalization.
-     - Features: DHT11 temperature, humidity, recursive EMA, and causal deltas
-       (15s / 30s / 60s / 120s) — solves SW-420 vibration non-triggering.
+     - Architecture: Binary Logistic Regression (6 -> 1, Sigmoid) with
+       StandardScaler normalization, L2 regularization (C=0.2), and capped
+       class weights (<= 3x) to preserve physical temperature boundaries.
+     - Features: DHT11 smoothed temperature EMA (30s), causal EMA temperature
+       deltas (15s / 30s / 60s / 120s), and 120s EMA humidity delta —
+       invariant to ambient room baseline RH (prevents false AC=ON on humid
+       Bangkok days or false AC=OFF in dry demo rooms).
 
 Evaluation uses strictly time-/episode-based holdout splits (NO random row
 shuffling) to prevent temporal data leakage, and benchmarks Logistic Regression,
@@ -76,6 +79,8 @@ AC_LAG_30S = 6      # ~30s
 AC_LAG_60S = 12     # ~60s
 AC_LAG_120S = 24    # ~120s
 AC_TEMP_EMA_ALPHA = 2.0 / 7.0  # span=6 causal EMA (exact match to C++ 1-liner)
+AC_LOGREG_C = 0.2              # Stronger L2 regularization prevents collinear sign-flips
+AC_MAX_CLASS_WEIGHT = 3.0      # Cap minority class weight so steady-state T50 stays ~25C
 
 STATUS_LABELS = ["AWAKE", "SLEEPING", "ABSENT"]
 STATUS_LABEL_TO_ID = {
@@ -96,15 +101,12 @@ STATUS_FEATURE_NAMES = [
 ]
 
 AC_FEATURE_NAMES = [
-    "temp_c",
-    "hum_pct",
-    "temp_d15s",
-    "temp_d30s",
-    "temp_d60s",
-    "temp_d120s",
-    "hum_d30s",
-    "hum_d60s",
     "temp_ema30s",
+    "temp_ema_d15s",
+    "temp_ema_d30s",
+    "temp_ema_d60s",
+    "temp_ema_d120s",
+    "hum_ema_d120s",
 ]
 
 
@@ -307,9 +309,12 @@ def extract_status_features(df: pd.DataFrame) -> np.ndarray:
 
 def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Computes the 9 DHT11 causal features using a fixed ring buffer & recursive
-    EMA matching C++ `AirtomicRuleEngine` bit-for-bit.
-    Returns (features[n, 9], valid_mask[n]).
+    Computes the 6 humidity-level-invariant DHT11 causal features using fixed
+    EMA ring buffers matching C++ `AirtomicRuleEngine` bit-for-bit:
+      [temp_ema30s, temp_ema_d15s, temp_ema_d30s, temp_ema_d60s, temp_ema_d120s, hum_ema_d120s]
+    Omits raw `hum_pct` level and collinear raw `temp_c` so steady-state AC
+    classification generalizes across both humid and dry ambient rooms.
+    Returns (features[n, 6], valid_mask[n]).
     """
     n = len(df)
     temp = df["temperature_c"].to_numpy(dtype=np.float64)
@@ -325,6 +330,7 @@ def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     ring_count = 0
     ema_initialized = False
     temp_ema = 25.0
+    hum_ema = 50.0
 
     for i in range(n):
         tc = float(temp[i])
@@ -333,34 +339,27 @@ def extract_ac_features(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
             continue
 
         valid[i] = True
-        t_ring[ring_idx] = tc
-        h_ring[ring_idx] = hp
+        if not ema_initialized:
+            temp_ema = tc
+            hum_ema = hp
+            ema_initialized = True
+        else:
+            temp_ema = AC_TEMP_EMA_ALPHA * tc + (1.0 - AC_TEMP_EMA_ALPHA) * temp_ema
+            hum_ema = AC_TEMP_EMA_ALPHA * hp + (1.0 - AC_TEMP_EMA_ALPHA) * hum_ema
+
+        t_ring[ring_idx] = temp_ema
+        h_ring[ring_idx] = hum_ema
         cur_idx = ring_idx
         ring_idx = (ring_idx + 1) % hist_cap
         if ring_count < hist_cap:
             ring_count += 1
 
-        if not ema_initialized:
-            temp_ema = tc
-            ema_initialized = True
-        else:
-            temp_ema = AC_TEMP_EMA_ALPHA * tc + (1.0 - AC_TEMP_EMA_ALPHA) * temp_ema
-
-        def lag_diff(ring: np.ndarray, cur_val: float, lag: int) -> float:
-            if ring_count <= lag:
-                return 0.0
-            past_idx = (cur_idx - lag) % hist_cap
-            return cur_val - float(ring[past_idx])
-
-        feats[i, 0] = tc
-        feats[i, 1] = hp
-        feats[i, 2] = lag_diff(t_ring, tc, AC_LAG_15S)
-        feats[i, 3] = lag_diff(t_ring, tc, AC_LAG_30S)
-        feats[i, 4] = lag_diff(t_ring, tc, AC_LAG_60S)
-        feats[i, 5] = lag_diff(t_ring, tc, AC_LAG_120S)
-        feats[i, 6] = lag_diff(h_ring, hp, AC_LAG_30S)
-        feats[i, 7] = lag_diff(h_ring, hp, AC_LAG_60S)
-        feats[i, 8] = temp_ema
+        feats[i, 0] = temp_ema
+        feats[i, 1] = 0.0 if ring_count <= AC_LAG_15S else (temp_ema - t_ring[(cur_idx - AC_LAG_15S) % hist_cap])
+        feats[i, 2] = 0.0 if ring_count <= AC_LAG_30S else (temp_ema - t_ring[(cur_idx - AC_LAG_30S) % hist_cap])
+        feats[i, 3] = 0.0 if ring_count <= AC_LAG_60S else (temp_ema - t_ring[(cur_idx - AC_LAG_60S) % hist_cap])
+        feats[i, 4] = 0.0 if ring_count <= AC_LAG_120S else (temp_ema - t_ring[(cur_idx - AC_LAG_120S) % hist_cap])
+        feats[i, 5] = 0.0 if ring_count <= AC_LAG_120S else (hum_ema - h_ring[(cur_idx - AC_LAG_120S) % hist_cap])
 
     return feats, valid
 
@@ -459,15 +458,29 @@ def fit_status_mlp(pipe: Pipeline, X: np.ndarray, y: np.ndarray) -> Pipeline:
     return pipe
 
 
-def make_ac_logreg() -> Pipeline:
+def compute_capped_ac_class_weight(
+    y: np.ndarray,
+    max_ratio: float = AC_MAX_CLASS_WEIGHT,
+) -> Dict[int, float]:
+    """Caps inverse-frequency binary class weights at `max_ratio` (e.g. 3:1)."""
+    n_off = int(np.sum(y == 0))
+    n_on = int(np.sum(y == 1))
+    if n_off == 0 or n_on == 0:
+        return {0: 1.0, 1: 1.0}
+    w_off = min(max_ratio, max(1.0, float(n_on) / float(n_off)))
+    w_on = min(max_ratio, max(1.0, float(n_off) / float(n_on)))
+    return {0: w_off, 1: w_on}
+
+
+def make_ac_logreg(class_weight: Optional[Dict[int, float]] = None) -> Pipeline:
     return Pipeline([
         ("scaler", StandardScaler()),
         (
             "clf",
             LogisticRegression(
-                C=1.0,
+                C=AC_LOGREG_C,
                 max_iter=500,
-                class_weight="balanced",
+                class_weight=class_weight if class_weight is not None else "balanced",
                 random_state=42,
             ),
         ),
@@ -556,16 +569,16 @@ def benchmark_ac_models(
     splits: List[Tuple[str, np.ndarray, np.ndarray]],
 ) -> Tuple[List[str], Dict[str, List[EvalResult]]]:
     candidates = {
-        "Logistic Regression [SELECTED]": make_ac_logreg,
-        "Tiny MLP (12,6)": lambda: Pipeline([
+        "Logistic Regression [SELECTED]": lambda cw: make_ac_logreg(class_weight=cw),
+        "Tiny MLP (12,6)": lambda cw: Pipeline([
             ("scaler", StandardScaler()),
             ("clf", MLPClassifier(hidden_layer_sizes=(12, 6), alpha=0.05, max_iter=500, random_state=42)),
         ]),
-        "Random Forest (15, d=5)": lambda: RandomForestClassifier(
-            n_estimators=15, max_depth=5, class_weight="balanced", random_state=42
+        "Random Forest (15, d=5)": lambda cw: RandomForestClassifier(
+            n_estimators=15, max_depth=5, class_weight=cw, random_state=42
         ),
-        "Decision Tree (d=5)": lambda: DecisionTreeClassifier(
-            max_depth=5, class_weight="balanced", random_state=42
+        "Decision Tree (d=5)": lambda cw: DecisionTreeClassifier(
+            max_depth=5, class_weight=cw, random_state=42
         ),
     }
 
@@ -574,8 +587,9 @@ def benchmark_ac_models(
 
     for fold_name, tr, te in splits:
         lines.append(f"\n--- Model 2 (AC State) | {fold_name} (train={len(tr):,}, test={len(te):,}) ---")
+        fold_cw = compute_capped_ac_class_weight(y[tr])
         for mname, factory in candidates.items():
-            clf = factory()
+            clf = factory(fold_cw)
             clf.fit(X[tr], y[tr])
             pred = clf.predict(X[te])
             acc = accuracy_score(y[te], pred)
@@ -691,7 +705,7 @@ def export_cpp_header(
 //   Classes: [0] AWAKE, [1] SLEEPING, [2] ABSENT
 //   Features: {", ".join(STATUS_FEATURE_NAMES)}
 //
-// Model 2 (AC State): Binary Logistic Regression (9 -> 1, StandardScaler + Sigmoid)
+// Model 2 (AC State): Binary Logistic Regression ({len(AC_FEATURE_NAMES)} -> 1, StandardScaler + Sigmoid)
 //   Output: P(AC == ON) in [0.0, 1.0]
 //   Features: {", ".join(AC_FEATURE_NAMES)}
 //
@@ -747,7 +761,7 @@ static constexpr float kAcTempEmaAlpha = {fmt_float(AC_TEMP_EMA_ALPHA)};
 {fmt_1d_array("kStatusB2", b2)}
 
 // ============================================================================
-// Model 2 Parameters: AC State Logistic Regression (9 -> 1)
+// Model 2 Parameters: AC State Logistic Regression ({len(AC_FEATURE_NAMES)} -> 1)
 // ============================================================================
 {fmt_1d_array("kAcMean", ac_mean)}
 {fmt_1d_array("kAcScale", ac_scale)}
@@ -883,14 +897,35 @@ def run_sanity_checks(status_pipe: Pipeline, ac_pipe: Optional[Pipeline]) -> Lis
     lines.append(f"  Status Sanity Summary: {st_pass}/{len(status_cases)} passed")
 
     if ac_pipe is not None:
+        # Verify physical sign monotonicity: colder temp / cooling deltas => AC ON (<0),
+        # rising vent RH delta (wet-coil compressor cycle / cooling) => AC ON (>=0).
+        ac_lr: LogisticRegression = ac_pipe.named_steps["clf"]
+        sign = 1.0 if int(ac_lr.classes_[1]) == 1 else -1.0
+        ac_w = sign * np.asarray(ac_lr.coef_[0], dtype=np.float64)
+        temp_signs_ok = all(ac_w[i] < 0.0 for i in range(5))
+        hum_delta_ok = ac_w[5] >= 0.0
+        signs_ok = temp_signs_ok and hum_delta_ok
+        w_summary = ", ".join(f"{name}={w:+.2f}" for name, w in zip(AC_FEATURE_NAMES, ac_w))
+        lines.append(
+            f"  [{'PASS' if signs_ok else 'FAIL'}] AC     | Physical weight signs                  -> {w_summary}"
+        )
+
+        # Features: [temp_ema30s, temp_ema_d15s, temp_ema_d30s, temp_ema_d60s, temp_ema_d120s, hum_ema_d120s]
         ac_cases = [
-            ("Boot with AC ON (15C, 82%RH)",              [15.0, 82.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0, 15.0], "ON"),
-            ("Boot with AC OFF (29C, 45%RH)",             [29.0, 45.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0, 29.0], "OFF"),
-            ("Night compressor cycle (21C, 90%RH)",       [21.0, 90.0,  0.2,  0.3,  0.5,  1.0,  0.0,  1.0, 20.8], "ON"),
-            ("AC turned OFF 60s ago (warming +3.5C)",     [17.5, 84.0,  1.5,  2.5,  3.5,  4.0, -2.0, -3.0, 16.5], "OFF"),
-            ("AC turned ON 60s ago (cooling -3.5C)",      [25.5, 48.0, -1.5, -2.5, -3.5, -4.0,  3.0,  5.0, 26.8], "ON"),
+            ("Boot with AC ON (15C, 82%RH)",              [15.0,  0.0,  0.0,  0.0,  0.0,  0.0], "ON"),
+            ("Boot with AC OFF dry (29C, 45%RH)",         [29.0,  0.0,  0.0,  0.0,  0.0,  0.0], "OFF"),
+            ("Night compressor cycle (21C, +2%RH/2m)",    [20.8,  0.2,  0.3,  0.5,  1.0,  2.0], "ON"),
+            ("AC turned OFF 60s ago (+3.5C, -5%RH)",      [16.5,  1.5,  2.5,  3.5,  4.0, -5.0], "OFF"),
+            ("AC turned ON 60s ago (-3.5C, +8%RH)",       [26.8, -1.5, -2.5, -3.5, -4.0,  8.0], "ON"),
+            ("BKK humid AC OFF (30C, 65%RH)",             [30.0,  0.0,  0.0,  0.0,  0.0,  0.0], "OFF"),
+            ("Rainy BKK AC OFF (28C, 75%RH)",             [28.0,  0.0,  0.0,  0.0,  0.0,  0.0], "OFF"),
+            ("Humid night AC OFF (27C, 80%RH)",           [27.0,  0.0,  0.0,  0.0,  0.0,  0.0], "OFF"),
+            ("Hot humid AC OFF (33C, 70%RH)",             [33.0,  0.0,  0.0,  0.0,  0.0,  0.0], "OFF"),
+            ("Dry room AC ON (20C, 55%RH)",               [20.0,  0.0,  0.0,  0.0,  0.0,  0.0], "ON"),
+            ("Demo room AC ON (22C, 50%RH)",              [22.0,  0.0,  0.0,  0.0,  0.0,  0.0], "ON"),
+            ("Cold dry AC ON (18C, 60%RH)",               [18.0,  0.0,  0.0,  0.0,  0.0,  0.0], "ON"),
         ]
-        ac_pass = 0
+        ac_pass = int(signs_ok)
         for desc, feat, exp in ac_cases:
             p_on = float(ac_pipe.predict_proba(np.array([feat], dtype=np.float32))[0, 1])
             pred_lbl = "ON" if p_on >= 0.5 else "OFF"
@@ -900,7 +935,7 @@ def run_sanity_checks(status_pipe: Pipeline, ac_pipe: Optional[Pipeline]) -> Lis
             lines.append(
                 f"  [{mark}] AC     | {desc:38s} -> {pred_lbl:8s} (p_on={p_on:.3f}) expected={exp}"
             )
-        lines.append(f"  AC Sanity Summary    : {ac_pass}/{len(ac_cases)} passed")
+        lines.append(f"  AC Sanity Summary    : {ac_pass}/{len(ac_cases) + 1} passed")
 
     return lines
 
@@ -974,8 +1009,8 @@ def write_evaluation_report(
             "",
             "## 2. Model 2 — AC State (`OFF` / `ON`)",
             "",
-            "- **Selected Model:** Binary Logistic Regression (`9 -> 1`, Sigmoid, `StandardScaler`, `class_weight='balanced'`)",
-            f"- **Features (DHT11 Temp + Humidity + Causal Deltas):** `{', '.join(AC_FEATURE_NAMES)}`",
+            f"- **Selected Model:** Binary Logistic Regression (`{len(AC_FEATURE_NAMES)} -> 1`, Sigmoid, `StandardScaler`, L2 `C={AC_LOGREG_C}`, capped class weights `<= {AC_MAX_CLASS_WEIGHT:.0f}x`)",
+            f"- **Features (DHT11 Temp EMA + Causal Temp/Humidity Deltas — ambient-RH invariant):** `{', '.join(AC_FEATURE_NAMES)}`",
             f"- **Class Distribution:** OFF: {counts_ac.get(0, 0):,}, ON: {counts_ac.get(1, 0):,}",
             f"- **Parameters:** `{ac_params}` floats (`{ac_params*4:,}` bytes)",
             "",
@@ -1102,7 +1137,8 @@ def main() -> int:
         ac_lines, ac_results = benchmark_ac_models(X_ac, y_ac, ac_splits)
         print("\n".join(ac_lines))
 
-        ac_pipe = make_ac_logreg()
+        ac_cw = compute_capped_ac_class_weight(y_ac)
+        ac_pipe = make_ac_logreg(class_weight=ac_cw)
         ac_pipe.fit(X_ac, y_ac)
 
         # Pick 3 representative rows for C++ numerical parity checks

@@ -216,6 +216,7 @@ class AirtomicRuleEngine {
   uint8_t acSampleCount_ = 0;
   bool tempEmaInitialized_ = false;
   float tempEma30_ = 25.0f;
+  float humEma30_ = 50.0f;
 
   uint8_t vibHistory_[kMaxVibHistory] = {};
   uint8_t vibWriteIdx_ = 0;

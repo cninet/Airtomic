@@ -11,12 +11,12 @@
 | ส่วนประกอบ | อัลกอริทึม / วิธี | ฟีเจอร์อินพุต (Causal, ตรงกัน 100% ระหว่าง Python & C++) | ขนาดบน ESP32 |
 | :--- | :--- | :--- | :---: |
 | **Model 1 — Room Status**<br>(`AWAKE` / `SLEEPING` / `ABSENT`) | **Tiny MLP Neural Network**<br>(`7 → 8 → 3`, `StandardScaler` + ReLU + Softmax, L2 `alpha=1.0`, balanced weights) | **7 ฟีเจอร์จาก PIR + ประตู (HC-SR04) เท่านั้น:**<br>`pir`, `log_idle_ratio`, `pir_rate_short` (30s), `pir_rate_mid` (2m), `pir_rate_long` (5m), `unconfirmed_exit`, `door_delta_norm` | **420 bytes**<br>(105 floats) |
-| **Model 2 — AC State**<br>(`ON` / `OFF`) | **Binary Logistic Regression**<br>(`9 → 1`, `StandardScaler` + Sigmoid + Probability Hysteresis `0.60 / 0.40`) | **9 ฟีเจอร์จาก DHT11:**<br>`temp_c`, `hum_pct`, `temp_d15s`, `temp_d30s`, `temp_d60s`, `temp_d120s`, `hum_d30s`, `hum_d60s`, `temp_ema30s` *(fallback เป็น SW-420 เฉพาะเมื่อ DHT11 หลุด/NaN)* | **112 bytes**<br>(28 floats) |
+| **Model 2 — AC State**<br>(`ON` / `OFF`) | **Binary Logistic Regression**<br>(`6 → 1`, `StandardScaler` + Sigmoid, L2 `C=0.2`, capped weights `≤ 3×` + Probability Hysteresis `0.60 / 0.40`) | **6 ฟีเจอร์จาก DHT11 (ไม่พึ่งระดับความชื้นห้องฐาน):**<br>`temp_ema30s`, `temp_ema_d15s`, `temp_ema_d30s`, `temp_ema_d60s`, `temp_ema_d120s`, `hum_ema_d120s` *(fallback เป็น SW-420 เฉพาะเมื่อ DHT11 หลุด/NaN)* | **76 bytes**<br>(19 floats) |
 | **Light State**<br>(`ON` / `OFF`) | **Calibrated Hysteresis** | `LDR` (`ON >= 1000`, `OFF <= 400`, รองรับ `lightInverted` สำหรับ KY-018) หรือ `BH1750 lux` | — |
 | **Safety Guard (M7)** | Embedded State Guard (ไม่ใช่ตัวจำแนกสถานะ) | กัน PIR warm-up 60 วิแรก, ต้องมั่นใจ `ABSENT` (`conf >= 0.75`) ต่อเนื่องครบ `alertDelayMs` / `absentConfirmMs` ก่อนแจ้ง Discord / สั่ง Servo, พร้อม Verification + Retry cap (สูงสุด 2 ครั้ง) | — |
 
-- **รวมขนาดพารามิเตอร์ทั้ง 2 โมเดล:** **`532 bytes`** ใน Flash (`133 float32`), **`0 bytes` heap allocation**, รัน inference ระดับไมโครวินาที
-- **Gateway Build จริง (`env:gateway` on DOIT ESP32 DevKit V1):** RAM `17.4%` (`57,076 / 327,680 B`), Flash `82.1%` (`1,075,523 / 1,310,720 B`)
+- **รวมขนาดพารามิเตอร์ทั้ง 2 โมเดล:** **`496 bytes`** ใน Flash (`124 float32`), **`0 bytes` heap allocation**, รัน inference ระดับไมโครวินาที
+- **Gateway Build จริง (`env:gateway` on DOIT ESP32 DevKit V1):** RAM `17.4%` (`57,076 / 327,680 B`), Flash `82.1%` (`1,075,575 / 1,310,720 B`)
 
 ---
 
@@ -31,7 +31,7 @@ ai_model/
     ├── AirtomicMLModel.h        # Pure C++11/17 ML inference header (สร้างอัตโนมัติจาก Python)
     ├── AirtomicRuleAI.h         # Interface ที่ Gateway เรียกใช้ (คง signature เดิม 100%)
     ├── AirtomicRuleAI.cpp       # Feature extraction + เรียก AirtomicMLModel.h + Safety Guard
-    └── test_rule_ai.cpp         # Unit tests บน PC (19 เคส รวม numerical parity & edge cases)
+    └── test_rule_ai.cpp         # Unit tests บน PC (20 เคส รวม numerical parity & humid/dry generalization)
 ```
 
 ---
@@ -42,11 +42,11 @@ ai_model/
   - **Model 1 (Room Status — Tiny MLP `7→8→3`):**
     - Fold 1 (เทสต์ครึ่งคืนหลัง + เช้า + ABSENT 31.5 นาที): **Accuracy `95.84%`, Macro-F1 `92.88%`, `ABSENT Recall 100.0%` (`379/379`), `SLEEP → ABSENT 0.00%` (`0/3,447`)**
     - Fold 2 (สลับเทรนครึ่งหลัง → เทสต์ครึ่งแรก): **Accuracy `91.21%`, Macro-F1 `77.29%`, `SLEEP → ABSENT 0.00%`**
-  - **Model 2 (AC State — Logistic Regression `9→1`):**
-    - Leave-One-OFF-Episode-Out 3 Folds: **Accuracy `98.01% / 95.94% / 99.57%`** (Macro-F1 `97.76% / 94.57% / 99.56%`)
+  - **Model 2 (AC State — Logistic Regression `6→1`):**
+    - Leave-One-OFF-Episode-Out 3 Folds: **Accuracy `97.01% / 97.79% / 96.67%`** (Macro-F1 `96.56% / 97.06% / 96.63%`, ผ่าน physical weight-sign & humid/dry generalization `13/13`)
 - **C++ End-to-End Replay ครบทั้ง `9,079` แถว (`AirtomicRuleEngine::update`):**
-  - Status Acc: **`94.13%`** (`ABSENT Recall 100.0%`, `SLEEP → ABSENT = 0/6,520`, False Auto-Off ขณะนอน = **`0`**)
-  - AC Acc: **`98.96%`** (แม้ `ac_vibration = 0` ทุกแถว) · Light Acc: **`100.00%`**
+  - Status Acc: **`94.18%`** (`ABSENT Recall 99.31%`, `SLEEP → ABSENT = 0/6,520`, False Auto-Off ขณะนอน = **`0`**)
+  - AC Acc: **`99.17%`** (แม้ `ac_vibration = 0` ทุกแถว) · Light Acc: **`100.00%`**
   - ความตรงกันระหว่าง C++ กับ Python `scikit-learn`: ต่างกันสูงสุด `< 5 × 10⁻⁶`
 
 รายละเอียด Confusion Matrix และตารางเปรียบเทียบกับ `Logistic Regression`, `Random Forest`, `Decision Tree` ดูได้ใน [ml_evaluation_report.md](ml_evaluation_report.md)
@@ -61,7 +61,7 @@ python ai_model\train_and_export.py --input "C:\CEDT\Y2T1\EM SYS\Project\0512202
 ```
 *(หรือระบุไฟล์จาก `prepare_ai_dataset.py` เช่น `--input tests\metrics\data\real\ai_training_dataset.csv`)*
 
-### 2. คอมไพล์และรัน C++ Unit Tests บน PC (19 เคส)
+### 2. คอมไพล์และรัน C++ Unit Tests บน PC (20 เคส)
 ```powershell
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iai_model\cpp ai_model\cpp\AirtomicRuleAI.cpp ai_model\cpp\test_rule_ai.cpp -o $env:TEMP\test_rule_ai.exe
 & $env:TEMP\test_rule_ai.exe

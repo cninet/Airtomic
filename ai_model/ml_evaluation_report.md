@@ -1,10 +1,10 @@
 # Airtomic On-Device ML Evaluation Report
 
-- **Generated:** `2026-12-06 14:15:31`
+- **Generated:** `2026-12-06 18:30:56`
 - **Dataset:** `05122026-06122026-1033-clean.csv` (9,079 rows, 12.62 hours)
 - **Status Class Distribution:** AWAKE: 2,124, SLEEPING: 6,520, ABSENT: 435
 - **Exported C++ Header:** `ai_model/cpp/AirtomicMLModel.h`
-- **Total Model Footprint:** `133` float32 parameters (`532` bytes Flash, 0 bytes heap)
+- **Total Model Footprint:** `124` float32 parameters (`496` bytes Flash, 0 bytes heap)
 
 ---
 
@@ -65,19 +65,19 @@ Confusion Matrix (rows=True [AWAKE, SLEEPING, ABSENT], cols=Pred):
 
 ## 2. Model 2 — AC State (`OFF` / `ON`)
 
-- **Selected Model:** Binary Logistic Regression (`9 -> 1`, Sigmoid, `StandardScaler`, `class_weight='balanced'`)
-- **Features (DHT11 Temp + Humidity + Causal Deltas):** `temp_c, hum_pct, temp_d15s, temp_d30s, temp_d60s, temp_d120s, hum_d30s, hum_d60s, temp_ema30s`
+- **Selected Model:** Binary Logistic Regression (`6 -> 1`, Sigmoid, `StandardScaler`, L2 `C=0.2`, capped class weights `<= 3x`)
+- **Features (DHT11 Temp EMA + Causal Temp/Humidity Deltas — ambient-RH invariant):** `temp_ema30s, temp_ema_d15s, temp_ema_d30s, temp_ema_d60s, temp_ema_d120s, hum_ema_d120s`
 - **Class Distribution:** OFF: 695, ON: 8,384
-- **Parameters:** `28` floats (`112` bytes)
+- **Parameters:** `19` floats (`76` bytes)
 
 ### Leave-One-OFF-Episode-Out Holdout Comparison
 
 | Model | Mean Acc | Mean Macro-F1 | Fold Breakdown |
 | :--- | :---: | :---: | :--- |
-| Logistic Regression [SELECTED] | 97.84% | 97.30% | F1: 98.0% (OFF 97.0%) / F2: 95.9% (OFF 87.3%) / F3: 99.6% (OFF 99.7%) |
-| Tiny MLP (12,6) | 96.69% | 96.01% | F1: 98.6% (OFF 97.0%) / F2: 94.8% (OFF 83.1%) / F3: 96.7% (OFF 94.1%) |
-| Random Forest (15, d=5) | 97.06% | 96.45% | F1: 98.7% (OFF 97.0%) / F2: 95.2% (OFF 85.9%) / F3: 97.2% (OFF 95.1%) |
-| Decision Tree (d=5) | 96.72% | 96.22% | F1: 98.7% (OFF 97.0%) / F2: 95.9% (OFF 88.7%) / F3: 95.5% (OFF 92.1%) |
+| Logistic Regression [SELECTED] | 97.15% | 96.75% | F1: 97.0% (OFF 91.5%) / F2: 97.8% (OFF 91.5%) / F3: 96.7% (OFF 94.1%) |
+| Tiny MLP (12,6) | 96.37% | 95.54% | F1: 98.7% (OFF 96.6%) / F2: 93.7% (OFF 80.3%) / F3: 96.7% (OFF 94.1%) |
+| Random Forest (15, d=5) | 92.49% | 91.66% | F1: 97.3% (OFF 92.7%) / F2: 94.1% (OFF 81.7%) / F3: 86.1% (OFF 75.4%) |
+| Decision Tree (d=5) | 91.52% | 90.36% | F1: 97.3% (OFF 92.3%) / F2: 92.6% (OFF 73.2%) / F3: 84.6% (OFF 72.8%) |
 
 ### Selected Model 2 Detailed Classification Reports & Confusion Matrices
 
@@ -85,48 +85,48 @@ Confusion Matrix (rows=True [AWAKE, SLEEPING, ABSENT], cols=Pred):
 ```text
 precision    recall  f1-score   support
 
-         OFF     0.9701    0.9701    0.9701       234
-          ON     0.9850    0.9850    0.9850       468
+         OFF     0.9953    0.9145    0.9532       234
+          ON     0.9589    0.9979    0.9780       468
 
-    accuracy                         0.9801       702
-   macro avg     0.9776    0.9776    0.9776       702
-weighted avg     0.9801    0.9801    0.9801       702
+    accuracy                         0.9701       702
+   macro avg     0.9771    0.9562    0.9656       702
+weighted avg     0.9711    0.9701    0.9698       702
 
 Confusion Matrix (rows=True [OFF, ON], cols=Pred):
-[[227   7]
- [  7 461]]
+[[214  20]
+ [  1 467]]
 ```
 
 #### AC Episode Fold 2 (Holdout rows 7920..8191)
 ```text
 precision    recall  f1-score   support
 
-         OFF     0.9688    0.8732    0.9185        71
-          ON     0.9565    0.9900    0.9730       200
+         OFF     1.0000    0.9155    0.9559        71
+          ON     0.9709    1.0000    0.9852       200
 
-    accuracy                         0.9594       271
-   macro avg     0.9626    0.9316    0.9457       271
-weighted avg     0.9597    0.9594    0.9587       271
+    accuracy                         0.9779       271
+   macro avg     0.9854    0.9577    0.9706       271
+weighted avg     0.9785    0.9779    0.9775       271
 
 Confusion Matrix (rows=True [OFF, ON], cols=Pred):
-[[ 62   9]
- [  2 198]]
+[[ 65   6]
+ [  0 200]]
 ```
 
 #### AC Episode Fold 3 (Holdout rows 8389..9079)
 ```text
 precision    recall  f1-score   support
 
-         OFF     0.9949    0.9974    0.9962       390
-          ON     0.9967    0.9933    0.9950       300
+         OFF     1.0000    0.9410    0.9696       390
+          ON     0.9288    1.0000    0.9631       300
 
-    accuracy                         0.9957       690
-   macro avg     0.9958    0.9954    0.9956       690
-weighted avg     0.9957    0.9957    0.9957       690
+    accuracy                         0.9667       690
+   macro avg     0.9644    0.9705    0.9663       690
+weighted avg     0.9690    0.9667    0.9668       690
 
 Confusion Matrix (rows=True [OFF, ON], cols=Pred):
-[[389   1]
- [  2 298]]
+[[367  23]
+ [  0 300]]
 ```
 
 ---
@@ -142,10 +142,18 @@ Confusion Matrix (rows=True [OFF, ON], cols=Pred):
   [PASS] Status | Exited door 3 min ago (unconfirmed)    -> ABSENT   (p=[AWK:0.05, SLP:0.01, ABS:0.94]) expected=ABSENT
   [PASS] Status | Exited door 8 hours ago (unconfirmed)  -> ABSENT   (p=[AWK:0.00, SLP:0.00, ABS:1.00]) expected=ABSENT
   Status Sanity Summary: 6/6 passed
-  [PASS] AC     | Boot with AC ON (15C, 82%RH)           -> ON       (p_on=0.998) expected=ON
-  [PASS] AC     | Boot with AC OFF (29C, 45%RH)          -> OFF      (p_on=0.001) expected=OFF
-  [PASS] AC     | Night compressor cycle (21C, 90%RH)    -> ON       (p_on=1.000) expected=ON
-  [PASS] AC     | AC turned OFF 60s ago (warming +3.5C)  -> OFF      (p_on=0.001) expected=OFF
-  [PASS] AC     | AC turned ON 60s ago (cooling -3.5C)   -> ON       (p_on=1.000) expected=ON
-  AC Sanity Summary    : 5/5 passed
+  [PASS] AC     | Physical weight signs                  -> temp_ema30s=-2.82, temp_ema_d15s=-0.74, temp_ema_d30s=-0.29, temp_ema_d60s=-0.68, temp_ema_d120s=-0.49, hum_ema_d120s=+0.85
+  [PASS] AC     | Boot with AC ON (15C, 82%RH)           -> ON       (p_on=0.999) expected=ON
+  [PASS] AC     | Boot with AC OFF dry (29C, 45%RH)      -> OFF      (p_on=0.064) expected=OFF
+  [PASS] AC     | Night compressor cycle (21C, +2%RH/2m) -> ON       (p_on=0.879) expected=ON
+  [PASS] AC     | AC turned OFF 60s ago (+3.5C, -5%RH)   -> OFF      (p_on=0.005) expected=OFF
+  [PASS] AC     | AC turned ON 60s ago (-3.5C, +8%RH)    -> ON       (p_on=1.000) expected=ON
+  [PASS] AC     | BKK humid AC OFF (30C, 65%RH)          -> OFF      (p_on=0.033) expected=OFF
+  [PASS] AC     | Rainy BKK AC OFF (28C, 75%RH)          -> OFF      (p_on=0.124) expected=OFF
+  [PASS] AC     | Humid night AC OFF (27C, 80%RH)        -> OFF      (p_on=0.224) expected=OFF
+  [PASS] AC     | Hot humid AC OFF (33C, 70%RH)          -> OFF      (p_on=0.004) expected=OFF
+  [PASS] AC     | Dry room AC ON (20C, 55%RH)            -> ON       (p_on=0.977) expected=ON
+  [PASS] AC     | Demo room AC ON (22C, 50%RH)           -> ON       (p_on=0.912) expected=ON
+  [PASS] AC     | Cold dry AC ON (18C, 60%RH)            -> ON       (p_on=0.995) expected=ON
+  AC Sanity Summary    : 13/13 passed
 ```
