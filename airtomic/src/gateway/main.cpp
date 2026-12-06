@@ -20,15 +20,35 @@
 namespace {
 constexpr size_t kRecentCount = 16;
 constexpr uint32_t kDuplicateWindowMs = ACK_TIMEOUT_MS * (MAX_RETRIES + 1) + 300;
-constexpr size_t kCloudQueueDepth = 32;
+// Store-and-forward buffer while Wi-Fi/Firebase is down: SN01 sends every NODE_PERIOD_MS (5 s),
+// so 64 slots = 320 s (> 5 min) of readings. Lives on the heap (64 x 84 B PendingUpload = ~5.4 KB).
+constexpr size_t kCloudQueueDepth = 64;
 constexpr size_t kRemoteCmdQueueDepth = 4;
 constexpr size_t kMaxAiNodes = 8;
 // Physical servo on this gateway acts only for this node_id (prevents simulated nodes SN02/SN03 from moving it).
 constexpr char kActuatorNodeId[] = "SN01";
 // Poll /cmd/<kActuatorNodeId> at <= 1.5s cadence (meets TC-N06 <= 2s requirement).
 constexpr uint32_t kCmdPollIntervalMs = 1500;
-// Set true during live demo to use 30s ABSENT confirmation instead of 3 minutes.
+// Keep false for normal use (ABSENT confirmed after 3 minutes).
+// Flip to true ONLY when recording the demo clip / Live Demo: ABSENT is then confirmed in 30 s.
 constexpr bool kUseDemoFastAi = false;
+// ---- FreeRTOS task priorities (E1). Higher number = runs first. ----
+// 4 servoTask    (servo_actuator.cpp) safety-critical actuator, cuts PWM on timeout / E-Stop.
+// 3 aiControlTask real-time control loop: radio packet -> local sensors -> ML -> servo/cloud/alerts.
+//   (pirEventTask in local_sensors.cpp also runs at 3: deferred half of the PIR interrupt.)
+// 2 uploadTask   Firebase store-and-forward + /cmd polling; slow HTTPS, must not delay control.
+// 1 discordTask  best-effort notifications; anything above may preempt it.
+// 1 loopTask     (Arduino loop) Wi-Fi watchdog, LED, E-Stop button/Serial, HC-SR04 polling.
+// All tasks block on queues / vTaskDelay, so lower priorities still get CPU time.
+constexpr UBaseType_t kAiControlTaskPriority = 3;
+constexpr UBaseType_t kUploadTaskPriority = 2;
+constexpr UBaseType_t kDiscordTaskPriority = 1;
+constexpr uint32_t kAiControlStackBytes = 8192;  // AlertMsg (640 B) + vsnprintf + float printf
+// Wake aiControlTask at least this often (no packet) to apply remote-cmd events and summaries.
+constexpr uint32_t kAiIdleWakeMs = 100;
+// ---- Manual Emergency Stop (M7 / TC-E03) ----
+constexpr uint8_t kEStopButtonPin = 0;  // on-board BOOT button, active LOW
+constexpr uint32_t kEStopDebounceMs = 50;
 // ---- Discord notifications ----
 constexpr size_t kAlertQueueDepth = 16;
 constexpr int kDiscordMaxAttempts = 3;
@@ -132,8 +152,10 @@ bool cloudTaskStarted = false;
 uint32_t bootIdHigh = 0;
 uint32_t bootIdLow = 0;
 uint32_t uploadSequence = 0;
-uint32_t lastPacketLedWinkMs = 0;
-bool hasPacketLedWink = false;
+// Written by aiControlTask, read by loop for the LED; volatile so loop sees fresh values
+// (a torn read only shortens one 100 ms LED wink, so no lock needed).
+volatile uint32_t lastPacketLedWinkMs = 0;
+volatile bool hasPacketLedWink = false;
 
 void updateStatusLed(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
@@ -629,6 +651,65 @@ void uploadTask(void *) {
   }
 }
 
+// Owns aiSlots: the only task that touches AI engines, notification state and summary
+// stats, so none of that needs a mutex. Other tasks talk to it only through queues.
+void aiControlTask(void *) {
+  uint32_t lastSummaryMs = millis();
+  for (;;) {
+    ReceivedPacket packet;
+    if (xQueueReceive(radioQueue, &packet, pdMS_TO_TICKS(kAiIdleWakeMs)) == pdPASS) {
+      handlePacket(packet);
+    }
+    processPendingRemoteNotifications();
+    const uint32_t now = millis();
+    if (now - lastSummaryMs >= kSummaryIntervalMs) {
+      lastSummaryMs = now;
+      sendSummaries();
+    }
+  }
+}
+
+// Debounced BOOT button: each press toggles the servo E-Stop.
+void pollEStopButton(uint32_t now) {
+  static bool stableLevel = HIGH;
+  static bool lastRaw = HIGH;
+  static uint32_t lastChangeMs = 0;
+  const bool raw = digitalRead(kEStopButtonPin);
+  if (raw != lastRaw) {
+    lastRaw = raw;
+    lastChangeMs = now;
+  }
+  if (raw != stableLevel && now - lastChangeMs >= kEStopDebounceMs) {
+    stableLevel = raw;
+    if (stableLevel == LOW) {
+      airtomic_servo::setServoEmergencyStop(!airtomic_servo::isServoEmergencyStopped());
+    }
+  }
+}
+
+// Serial Monitor commands: "STOP" engages E-Stop, "RESUME" clears it (case-insensitive).
+void pollSerialCommands() {
+  static char line[16];
+  static size_t len = 0;
+  while (Serial.available() > 0) {
+    const char ch = static_cast<char>(Serial.read());
+    if (ch != '\n' && ch != '\r') {
+      if (len < sizeof(line) - 1) line[len++] = ch;
+      continue;
+    }
+    if (len == 0) continue;
+    line[len] = '\0';
+    len = 0;
+    if (strcasecmp(line, "STOP") == 0) {
+      airtomic_servo::setServoEmergencyStop(true);
+    } else if (strcasecmp(line, "RESUME") == 0) {
+      airtomic_servo::setServoEmergencyStop(false);
+    } else {
+      Serial.printf("Unknown command '%s' (use STOP or RESUME)\n", line);
+    }
+  }
+}
+
 void discordTask(void *) {
   static AlertMsg msg;  // static: keep the 640-byte buffer off the task stack
   for (;;) {
@@ -684,7 +765,7 @@ void setup() {
   if (discordConfigured()) {
     alertQueue = xQueueCreate(kAlertQueueDepth, sizeof(AlertMsg));
     if (alertQueue == nullptr ||
-        xTaskCreate(discordTask, "Discord", 8192, nullptr, 1, nullptr) != pdPASS) {
+        xTaskCreate(discordTask, "Discord", 8192, nullptr, kDiscordTaskPriority, nullptr) != pdPASS) {
       Serial.println("Discord task creation failed");
       if (alertQueue != nullptr) vQueueDelete(alertQueue);
       alertQueue = nullptr;
@@ -694,13 +775,19 @@ void setup() {
   }
   if (!cloudConfigured()) {
     Serial.println("Set Wi-Fi and Firebase in include/gateway_secrets.h (running AI + Serial only)");
-    return;
-  }
-  if (xTaskCreate(uploadTask, "Firebase", 8192, nullptr, 1, nullptr) == pdPASS) {
+  } else if (xTaskCreate(uploadTask, "Firebase", 8192, nullptr, kUploadTaskPriority, nullptr) == pdPASS) {
     cloudTaskStarted = true;
   } else {
     Serial.println("Firebase task creation failed");
   }
+  // Created last so cloudTaskStarted is final before the first packet is handled.
+  if (xTaskCreate(aiControlTask, "AiControl", kAiControlStackBytes, nullptr,
+                  kAiControlTaskPriority, nullptr) != pdPASS) {
+    Serial.println("AI control task creation failed");
+  }
+  pinMode(kEStopButtonPin, INPUT_PULLUP);
+  Serial.printf("Manual E-Stop: press BOOT (GPIO%u) or type STOP / RESUME. Free heap %u B\n",
+                kEStopButtonPin, static_cast<unsigned>(ESP.getFreeHeap()));
 }
 
 void loop() {
@@ -715,23 +802,13 @@ void loop() {
     lastChannel = channel;
   }
 
-  // Notification state lives in this task only, so no locking is needed.
+  // Light housekeeping only (priority 1). Packets + AI run in aiControlTask.
   const uint32_t now = millis();
   maintainWifi(now);
   updateStatusLed(now);
-  notifyWifiChanges(now);
-  processPendingRemoteNotifications();
-  static uint32_t lastSummaryMs = 0;
-  if (now - lastSummaryMs >= kSummaryIntervalMs) {
-    lastSummaryMs = now;
-    sendSummaries();
-  }
-
-  ReceivedPacket packet;
-  if (radioQueue != nullptr && xQueueReceive(radioQueue, &packet, pdMS_TO_TICKS(20)) == pdPASS) {
-    handlePacket(packet);
-  } else {
-    delay(1);
-  }
+  notifyWifiChanges(now);  // queueDiscord() is a thread-safe queue send
+  pollEStopButton(now);
+  pollSerialCommands();
   pollDoorDistance();
+  vTaskDelay(pdMS_TO_TICKS(10));
 }

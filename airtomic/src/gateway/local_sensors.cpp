@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace {
 
@@ -9,14 +11,27 @@ constexpr uint8_t kLdrPin = 34;  // ADC1 works while Wi-Fi is active.
 constexpr uint8_t kPirPin = 32;
 constexpr uint8_t kTrigPin = 27;  // HC-SR04 TRIG (mounted beside doorway)
 constexpr uint8_t kEchoPin = 33;  // HC-SR04 ECHO (via 2.2k/3.3k divider to 3.3V)
-constexpr uint32_t kEchoTimeoutUs = 30000;
+// 20 ms echo timeout = 20000 / 58 ~ 344 cm max range (wider than any doorway) and caps
+// how long pulseIn() can block the low-priority loop task (was 30 ms).
+constexpr uint32_t kEchoTimeoutUs = 20000;
 constexpr uint32_t kDoorPollIntervalMs = 150;
 constexpr uint8_t kDoorInvalidResetCount = 3;
 constexpr int64_t kPirWarmupUs = 60LL * 1000 * 1000;
 
 int64_t pirReadyAtUs;
-portMUX_TYPE pirMux = portMUX_INITIALIZER_UNLOCKED;
-bool pirMotionLatched = false;
+// ---- PIR: interrupt + deferred processing (E2) ----
+// ISR only wakes pirEventTask; all real work (timestamp, level, latch, log) runs in task context.
+constexpr UBaseType_t kPirTaskPriority = 3;  // same tier as AI control: motion must be latched promptly
+constexpr uint32_t kPirLogMinGapMs = 2000;   // rate-limit Serial log so a busy room cannot spam it
+portMUX_TYPE pirMux = portMUX_INITIALIZER_UNLOCKED;  // guards the three PIR fields below
+bool pirLevelHigh = false;                 // PIR output is HIGH right now (motion still in progress)
+bool pirTriggeredSinceLastPacket = false;  // a rising edge happened since the last readLocalSensors()
+int64_t lastPirTriggerUs = 0;              // esp_timer time of the latest rising edge
+TaskHandle_t pirTaskHandle = nullptr;
+
+// Door latch is written by pollDoorDistance() (loop task) and consumed by readLocalSensors()
+// (aiControlTask), so every access to the fields below goes through doorMux.
+portMUX_TYPE doorMux = portMUX_INITIALIZER_UNLOCKED;
 
 bool doorPollerActive = false;
 uint32_t lastDoorPollMs = 0;
@@ -33,11 +48,50 @@ float medianOf3(float a, float b, float c) {
   return (a + b + c) - lo - hi;
 }
 
-void IRAM_ATTR onPirRising() {
-  if (esp_timer_get_time() >= pirReadyAtUs) {
-    portENTER_CRITICAL_ISR(&pirMux);
-    pirMotionLatched = true;
-    portEXIT_CRITICAL_ISR(&pirMux);
+// Top half: runs on every PIR edge. Only a warm-up check and a task notification; no
+// Serial, no locks, no GPIO reads. portYIELD_FROM_ISR switches straight to pirEventTask
+// if it outranks the interrupted task, so the edge is handled within microseconds.
+void IRAM_ATTR onPirEdgeIsr() {
+  if (esp_timer_get_time() < pirReadyAtUs || pirTaskHandle == nullptr) return;
+  BaseType_t higherPriorityWoken = pdFALSE;
+  vTaskNotifyGiveFromISR(pirTaskHandle, &higherPriorityWoken);
+  portYIELD_FROM_ISR(higherPriorityWoken);
+}
+
+// Bottom half: blocks (0% CPU) until the ISR notifies it, then records the event.
+void pirEventTask(void *) {
+  // Before warm-up the ISR drops edges, so take one reading of the level the moment
+  // warm-up ends; after that the level is only updated from edge events.
+  const int64_t waitUs = pirReadyAtUs - esp_timer_get_time();
+  if (waitUs > 0) vTaskDelay(pdMS_TO_TICKS(waitUs / 1000) + 1);
+  const bool initialHigh = digitalRead(kPirPin) == HIGH;
+  portENTER_CRITICAL(&pirMux);
+  pirLevelHigh = initialHigh;
+  pirTriggeredSinceLastPacket = pirTriggeredSinceLastPacket || initialHigh;
+  portEXIT_CRITICAL(&pirMux);
+
+  uint32_t lastLogMs = 0;
+  bool loggedOnce = false;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // sleep until the next PIR edge
+    const int64_t nowUs = esp_timer_get_time();
+    const bool high = digitalRead(kPirPin) == HIGH;  // edge direction, read once per event
+    bool rising;
+    portENTER_CRITICAL(&pirMux);
+    rising = high && !pirLevelHigh;
+    pirLevelHigh = high;
+    if (rising) {
+      lastPirTriggerUs = nowUs;
+      pirTriggeredSinceLastPacket = true;
+    }
+    portEXIT_CRITICAL(&pirMux);
+
+    const uint32_t nowMs = millis();
+    if (rising && (!loggedOnce || nowMs - lastLogMs >= kPirLogMinGapMs)) {
+      loggedOnce = true;
+      lastLogMs = nowMs;
+      Serial.printf("PIR motion (IRQ) at t=%.3f s\n", nowUs / 1e6);
+    }
   }
 }
 
@@ -57,17 +111,17 @@ float takeDoorDistanceCm() {
   if (!doorPollerActive) {
     return readDistanceCm();
   }
+  float result = -1.0f;
+  portENTER_CRITICAL(&doorMux);
   if (hasLatchedDoorMin) {
-    const float result = latchedDoorMinCm;
+    result = latchedDoorMinCm;
     hasLatchedDoorMin = false;
     latchedDoorMinCm = -1.0f;
-    return result;
+  } else if (doorRecentCount > 0) {
+    result = doorRecent[(doorRecentIdx + 2) % 3];
   }
-  if (doorRecentCount > 0) {
-    const uint8_t latestIdx = (doorRecentIdx + 2) % 3;
-    return doorRecent[latestIdx];
-  }
-  return -1.0f;
+  portEXIT_CRITICAL(&doorMux);
+  return result;
 }
 
 }  // namespace
@@ -79,7 +133,13 @@ void beginLocalSensors() {
 
   pinMode(kPirPin, INPUT);
   pirReadyAtUs = esp_timer_get_time() + kPirWarmupUs;
-  attachInterrupt(kPirPin, onPirRising, RISING);
+  if (pirTaskHandle == nullptr &&
+      xTaskCreate(pirEventTask, "PirEvent", 3072, nullptr, kPirTaskPriority, &pirTaskHandle) != pdPASS) {
+    pirTaskHandle = nullptr;
+    Serial.println("PIR event task creation failed");
+  }
+  // CHANGE (not RISING) so the task also sees the falling edge and knows when motion ends.
+  attachInterrupt(kPirPin, onPirEdgeIsr, CHANGE);
 
   pinMode(kTrigPin, OUTPUT);
   digitalWrite(kTrigPin, LOW);
@@ -102,7 +162,9 @@ void pollDoorDistance() {
   doorPollerActive = true;
   lastDoorPollMs = now;
 
+  // pulseIn() runs outside the lock; only the short state update below is guarded.
   const float sample = readDistanceCm();
+  portENTER_CRITICAL(&doorMux);
   if (sample < 0.0f) {
     if (doorInvalidStreak < kDoorInvalidResetCount) {
       ++doorInvalidStreak;
@@ -111,6 +173,7 @@ void pollDoorDistance() {
         doorRecentIdx = 0;
       }
     }
+    portEXIT_CRITICAL(&doorMux);
     return;
   }
 
@@ -128,6 +191,7 @@ void pollDoorDistance() {
       hasLatchedDoorMin = true;
     }
   }
+  portEXIT_CRITICAL(&doorMux);
 }
 
 LocalReadings readLocalSensors(bool includeDistance) {
@@ -140,11 +204,13 @@ LocalReadings readLocalSensors(bool includeDistance) {
     return readings;
   }
 
+  // No GPIO polling here: just consume what the ISR + pirEventTask recorded.
+  // pir=1 if motion started since the last packet OR the PIR output is still HIGH.
   portENTER_CRITICAL(&pirMux);
-  const bool detected = pirMotionLatched;
-  pirMotionLatched = false;
+  const bool detected = pirTriggeredSinceLastPacket || pirLevelHigh;
+  pirTriggeredSinceLastPacket = false;
   portEXIT_CRITICAL(&pirMux);
 
-  readings.pir = (detected || digitalRead(kPirPin) == HIGH) ? 1 : 0;
+  readings.pir = detected ? 1 : 0;
   return readings;
 }
