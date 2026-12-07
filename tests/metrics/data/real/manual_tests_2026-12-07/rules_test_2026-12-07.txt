@@ -1,0 +1,18 @@
+# firebase/test_rules.sh run 2026-12-07 14:27:23 against live RTDB, node SN99 (same $node rules as SN01, avoids moving the real servo)
+pass  gateway writes latest nodes/SN99
+pass  gateway reads nodes
+pass  gateway appends history/TEST99
+      new history id: <id>
+pass  gateway overwrites history entry (deny)
+pass  record without seq (deny)
+pass  cmd ac=OFF
+pass  gateway reads cmd
+pass  gateway deletes cmd (ack)
+pass  cmd ac=ON (deny)
+pass  cmd fan=OFF (deny)
+pass  gateway edits operators (deny)
+pass  anonymous read nodes (deny)
+pass  anonymous cmd (deny)
+pass  anonymous write nodes (deny)
+pass  cleanup: delete nodes/SN99
+0 failure(s)
