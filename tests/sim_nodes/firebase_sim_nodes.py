@@ -223,8 +223,20 @@ class FirebaseGatewayClient:
 
 
 def load_config(env_path: Path) -> Dict[str, str]:
-    if load_dotenv is not None and env_path.exists():
-        load_dotenv(env_path)
+    if env_path.exists():
+        if load_dotenv is not None:
+            load_dotenv(env_path, override=True)
+        else:
+            # Built-in fallback parser when python-dotenv is not installed
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    os.environ[k] = v
     return {
         "FB_DB_URL": os.environ.get("FB_DB_URL", "").strip(),
         "FB_API_KEY": os.environ.get("FB_API_KEY", "").strip(),
