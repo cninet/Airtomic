@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <ctime>
 
 #include "AirtomicRuleAI.h"
 #include "discord_notify.h"
@@ -87,8 +88,15 @@ enum AlertKind : uint8_t {
 constexpr uint32_t kDeviceMinGapMs = 60UL * 1000;
 
 struct AlertMsg {
-  char text[640];  // Thai UTF-8 is 3 bytes per character
+  char text[640];      // Thai UTF-8 is 3 bytes per character
+  time_t eventTime;    // wall clock when queued (0 until NTP has synced)
+  uint32_t queuedMs;   // millis() when queued, to measure send delay
 };
+
+// Anything earlier means NTP has not synced yet and time() is still near 1970.
+constexpr time_t kMinValidEpoch = 1704067200;  // 2024-01-01 UTC
+// Only mention the delay when it is long enough to matter (retries, Wi-Fi down).
+constexpr uint32_t kReportDelayMs = 10UL * 1000;
 
 struct SummaryStats {
   uint32_t samples = 0;
@@ -223,6 +231,9 @@ bool queueDiscord(const char *format, ...) {
   va_start(args, format);
   vsnprintf(msg.text, sizeof(msg.text), format, args);
   va_end(args);
+  const time_t now = time(nullptr);
+  msg.eventTime = now >= kMinValidEpoch ? now : 0;
+  msg.queuedMs = millis();
   if (xQueueSend(alertQueue, &msg, 0) != pdPASS) {
     Serial.println("Discord queue full; message dropped");
     return false;
@@ -775,13 +786,36 @@ void pollSerialCommands() {
 }
 
 void discordTask(void *) {
-  static AlertMsg msg;  // static: keep the 640-byte buffer off the task stack
+  static AlertMsg msg;  // static: keep the 640-byte buffers off the task stack
+  static char out[sizeof(msg.text) + 96];
   for (;;) {
     if (xQueueReceive(alertQueue, &msg, portMAX_DELAY) != pdPASS) continue;
 
     for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
       while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
-      const int status = sendDiscord(msg.text);
+      // Footer with the event time. Discord renders <t:...:T> as HH:MM:SS in each
+      // reader's own time zone, so it can be compared with the message's arrival time.
+      const uint32_t delayMs = millis() - msg.queuedMs;
+      // Firebase normally starts NTP; start it here too so a Discord-only setup gets real times.
+      static bool ntpStarted = false;
+      if (!ntpStarted && time(nullptr) < kMinValidEpoch) {
+        configTime(0, 0, "pool.ntp.org", "time.google.com");
+        ntpStarted = true;
+      }
+      // Queued before NTP synced: work the event time back from the measured delay.
+      if (msg.eventTime == 0 && time(nullptr) >= kMinValidEpoch) {
+        msg.eventTime = time(nullptr) - static_cast<time_t>(delayMs / 1000);
+      }
+      int n = msg.eventTime
+                  ? snprintf(out, sizeof(out), "%s\n-# 🕒 เกิดเหตุ <t:%ld:T>",
+                             msg.text, static_cast<long>(msg.eventTime))
+                  : snprintf(out, sizeof(out), "%s\n-# 🕒 เวลายังไม่ซิงก์ (บูตมา %lus)",
+                             msg.text, static_cast<unsigned long>(msg.queuedMs / 1000));
+      if (delayMs >= kReportDelayMs && n > 0 && n < static_cast<int>(sizeof(out))) {
+        snprintf(out + n, sizeof(out) - n, " · ส่งช้า %lu วินาที",
+                 static_cast<unsigned long>(delayMs / 1000));
+      }
+      const int status = sendDiscord(out);
       if (status >= 200 && status < 300) {
         Serial.println("Discord message sent");
         break;
