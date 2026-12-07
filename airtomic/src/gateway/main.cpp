@@ -305,12 +305,15 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
   }
 
   // doorOpenTooLong stays true while the door is open: alert on the rising edge.
-  if (decision.doorOpenTooLong && !slot.doorWasOpen && cooldownPassed(slot, kAlertDoorOpen, now) &&
-      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\nระยะปกติ %.0f cm",
-                   slot.nodeId, decision.doorBaselineCm)) {
+  // Only latch once the alert is queued, so a full queue or cooldown retries on the next packet.
+  if (!decision.doorOpenTooLong) {
+    slot.doorWasOpen = false;
+  } else if (!slot.doorWasOpen && cooldownPassed(slot, kAlertDoorOpen, now) &&
+             queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\nระยะปกติ %.0f cm",
+                          slot.nodeId, decision.doorBaselineCm)) {
     markAlerted(slot, kAlertDoorOpen, now);
+    slot.doorWasOpen = true;
   }
-  slot.doorWasOpen = decision.doorOpenTooLong;
 
   // Enter / leave. The first decision after boot only sets the baseline.
   const bool occupied = decision.state != airtomic_ai::RoomState::ABSENT;
@@ -811,6 +814,7 @@ void discordTask(void *) {
   for (;;) {
     if (xQueueReceive(alertQueue, &msg, portMAX_DELAY) != pdPASS) continue;
 
+    bool sent = false, badRequest = false;
     for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
       while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
       // Log-style last line with the event time in Thai time (UTC+7, no DST), so a
@@ -845,13 +849,23 @@ void discordTask(void *) {
       const int status = sendDiscord(out);
       if (status >= 200 && status < 300) {
         Serial.println("Discord message sent");
+        sent = true;
         break;
       }
       Serial.printf("Discord send failed (%d), attempt %d/%d\n",
                     status, attempt, kDiscordMaxAttempts);
       // 4xx other than 429 (rate limit) means a bad webhook; retrying won't help.
-      if (status >= 400 && status < 500 && status != 429) break;
+      if (status >= 400 && status < 500 && status != 429) {
+        badRequest = true;
+        break;
+      }
       vTaskDelay(pdMS_TO_TICKS(5000 * attempt));
+    }
+    // Network/TLS failures: requeue instead of silently losing the alert. The original event
+    // time is kept, so it arrives late with "ส่งช้า" rather than not at all.
+    // ponytail: no retry cap; if Discord stays down the queue fills and new alerts are dropped (logged).
+    if (!sent && !badRequest && xQueueSendToBack(alertQueue, &msg, 0) != pdPASS) {
+      Serial.println("Discord queue full; failed message dropped");
     }
     // Stay well under Discord's webhook rate limit (about 5 requests / 2 s).
     vTaskDelay(pdMS_TO_TICKS(1000));
