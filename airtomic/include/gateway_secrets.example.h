@@ -16,3 +16,7 @@
 // Leave empty to disable alerts. Treat it as a secret: anyone with it can post.
 // Put the real URL only in gateway_secrets.h (gitignored), never in this file.
 #define DISCORD_WEBHOOK_URL ""
+
+// Optional. Password for Wi-Fi firmware updates (OTA, env:gateway_ota). Leave empty to disable OTA.
+// Upload with: set AIRTOMIC_OTA_PASSWORD=<same value>, then pio run -e gateway_ota -t upload
+#define OTA_PASSWORD ""

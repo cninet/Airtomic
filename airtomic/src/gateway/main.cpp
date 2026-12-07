@@ -16,6 +16,7 @@
 #include "firebase_cloud.h"
 #include "local_sensors.h"
 #include "messages.h"
+#include "ota_update.h"
 #include "servo_actuator.h"
 
 namespace {
@@ -926,5 +927,6 @@ void loop() {
   pollEStopButton(now);
   pollSerialCommands();
   pollDoorDistance();
+  otaLoop(now);  // E6: OTA upload + confirm/rollback of a new image
   vTaskDelay(pdMS_TO_TICKS(10));
 }
