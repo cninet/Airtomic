@@ -66,8 +66,8 @@ struct RuleAIConfig {
   // Light detection (calibrated hysteresis from real room LDR data: OFF=0, ON=1231..2425)
   // NOTE: Set true if using an active-low LDR module such as KY-018 (bright -> low ADC).
   bool lightInverted = false;
-  int16_t lightRawOnThreshold = 1000;
-  int16_t lightRawOffThreshold = 400;
+  int16_t lightRawOnThreshold = 1500;
+  int16_t lightRawOffThreshold = 1000;
   float luxOnThreshold = 60.0f;
   float luxOffThreshold = 35.0f;
 
