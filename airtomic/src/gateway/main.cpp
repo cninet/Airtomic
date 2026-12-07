@@ -86,6 +86,9 @@ enum AlertKind : uint8_t {
 // flickering vibration or LDR reading does not spam. A change inside the gap is
 // reported once the gap passes, if it still holds.
 constexpr uint32_t kDeviceMinGapMs = 60UL * 1000;
+// A new AC/light state must hold this long before it is reported, so a flickering
+// LDR or vibration reading that flips back and forth never reaches Discord.
+constexpr uint32_t kDeviceStableMs = 30UL * 1000;
 
 struct AlertMsg {
   char text[640];      // Thai UTF-8 is 3 bytes per character
@@ -97,6 +100,7 @@ struct AlertMsg {
 constexpr time_t kMinValidEpoch = 1704067200;  // 2024-01-01 UTC
 // Only mention the delay when it is long enough to matter (retries, Wi-Fi down).
 constexpr uint32_t kReportDelayMs = 10UL * 1000;
+constexpr time_t kThaiUtcOffsetSec = 7 * 3600;
 
 struct SummaryStats {
   uint32_t samples = 0;
@@ -161,6 +165,7 @@ struct NodeAiSlot {
   bool reportedOn[2] = {};
   bool deviceAlerted[2] = {};
   uint32_t lastDeviceAlertMs[2] = {};
+  uint32_t changeSeenMs[2] = {};  // when the unreported state was first seen; 0 = none
 };
 
 QueueHandle_t radioQueue = nullptr;
@@ -265,17 +270,23 @@ void notifyDeviceChanges(NodeAiSlot &slot, const airtomic_ai::RoomDecision &deci
     return;
   }
   for (int i = 0; i < 2; ++i) {
-    if (on[i] == slot.reportedOn[i]) continue;
+    if (on[i] == slot.reportedOn[i]) {
+      slot.changeSeenMs[i] = 0;  // flipped back before it settled: drop it
+      continue;
+    }
+    if (slot.changeSeenMs[i] == 0) slot.changeSeenMs[i] = now | 1;  // never store 0
+    if (now - slot.changeSeenMs[i] < kDeviceStableMs) continue;
     if (slot.deviceAlerted[i] && now - slot.lastDeviceAlertMs[i] < kDeviceMinGapMs) continue;
     const char *name = i == 0 ? "แอร์" : "ไฟ";
     const char *how = i == 0 ? "ยืนยันจากแรงสั่น" : "ยืนยันจากเซนเซอร์แสง";
     const bool sent = on[i]
-        ? queueDiscord("🔌 **[%s] %sเปิดแล้ว** (%s)", slot.nodeId, name, how)
-        : queueDiscord("✅ **[%s] %sปิดแล้ว** (%s)", slot.nodeId, name, how);
+        ? queueDiscord("🔌 **[%s] %sเปิดแล้ว**\n%s", slot.nodeId, name, how)
+        : queueDiscord("✅ **[%s] %sปิดแล้ว**\n%s", slot.nodeId, name, how);
     if (sent) {
       slot.reportedOn[i] = on[i];
       slot.deviceAlerted[i] = true;
       slot.lastDeviceAlertMs[i] = now;
+      slot.changeSeenMs[i] = 0;
     }
   }
 }
@@ -284,7 +295,7 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
   // shouldAlert fires only once per absence.
   if (decision.shouldAlert && cooldownPassed(slot, kAlertWasting, now) &&
       queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\n"
-                   "แอร์: %s · ไฟ: %s\nกรุณาตรวจสอบและปิดเพื่อประหยัดพลังงาน",
+                   "แอร์: %s · ไฟ: %s",
                    slot.nodeId, decision.acOn ? "เปิด" : "ปิด",
                    decision.lightOn ? "เปิด" : "ปิด")) {
     markAlerted(slot, kAlertWasting, now);
@@ -292,7 +303,7 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
 
   // doorOpenTooLong stays true while the door is open: alert on the rising edge.
   if (decision.doorOpenTooLong && !slot.doorWasOpen && cooldownPassed(slot, kAlertDoorOpen, now) &&
-      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\n(ระยะปกติ %.0f cm)",
+      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\nระยะปกติ %.0f cm",
                    slot.nodeId, decision.doorBaselineCm)) {
     markAlerted(slot, kAlertDoorOpen, now);
   }
@@ -306,10 +317,10 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
   } else if (occupied != slot.reportedOccupied &&
              (!slot.occupancyAlerted || now - slot.lastOccupancyAlertMs >= kOccupancyMinGapMs)) {
     const bool sent = occupied
-        ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง** (%s)", slot.nodeId,
+        ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง**\nสถานะ: %s", slot.nodeId,
                        decision.state == airtomic_ai::RoomState::SLEEPING ? "กำลังนอน" : "ตื่นอยู่")
         : queueDiscord("⚪ **[%s] ห้องว่างแล้ว**%s", slot.nodeId,
-                       decision.acOn || decision.lightOn ? " (แอร์/ไฟยังเปิดอยู่)" : "");
+                       decision.acOn || decision.lightOn ? "\nแอร์/ไฟยังเปิดอยู่" : "");
     if (sent) {
       slot.reportedOccupied = occupied;
       slot.occupancyAlerted = true;
@@ -321,24 +332,24 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
 void notifyClimate(NodeAiSlot &slot, const NodeMsg &reading) {
   if (std::isfinite(reading.temp)) {
     if (!slot.tempHigh && reading.temp >= kTempHighC) {
-      if (queueDiscord("🌡️ **[%s] อุณหภูมิสูง %.1f°C** (เกณฑ์ %.0f°C)",
+      if (queueDiscord("🌡️ **[%s] อุณหภูมิสูง %.1f°C**\nเกณฑ์ %.0f°C",
                        slot.nodeId, reading.temp, kTempHighC)) {
         slot.tempHigh = true;
       }
     } else if (slot.tempHigh && reading.temp <= kTempClearC) {
-      if (queueDiscord("✅ [%s] อุณหภูมิกลับมาปกติ %.1f°C", slot.nodeId, reading.temp)) {
+      if (queueDiscord("✅ **[%s] อุณหภูมิกลับมาปกติ**\n%.1f°C", slot.nodeId, reading.temp)) {
         slot.tempHigh = false;
       }
     }
   }
   if (std::isfinite(reading.hum)) {
     if (!slot.humHigh && reading.hum >= kHumHighPct) {
-      if (queueDiscord("💧 **[%s] ความชื้นสูง %.0f%%** (เกณฑ์ %.0f%%)",
+      if (queueDiscord("💧 **[%s] ความชื้นสูง %.0f%%**\nเกณฑ์ %.0f%%",
                        slot.nodeId, reading.hum, kHumHighPct)) {
         slot.humHigh = true;
       }
     } else if (slot.humHigh && reading.hum <= kHumClearPct) {
-      if (queueDiscord("✅ [%s] ความชื้นกลับมาปกติ %.0f%%", slot.nodeId, reading.hum)) {
+      if (queueDiscord("✅ **[%s] ความชื้นกลับมาปกติ**\n%.0f%%", slot.nodeId, reading.hum)) {
         slot.humHigh = false;
       }
     }
@@ -415,7 +426,7 @@ void notifyWifiChanges(uint32_t now) {
     queueDiscord("🟢 **Gateway ออนไลน์แล้ว**\nWi-Fi: %s · สัญญาณ %d dBm",
                  WiFi.SSID().c_str(), WiFi.RSSI());
   } else if (now - disconnectedAt >= kMinOfflineReportMs) {
-    queueDiscord("🔄 **Gateway กลับมาออนไลน์** หลังหลุดไป %lu วินาที\nสัญญาณ %d dBm",
+    queueDiscord("🔄 **Gateway กลับมาออนไลน์**\nหลุดไป %lu วินาที · สัญญาณ %d dBm",
                  static_cast<unsigned long>((now - disconnectedAt) / 1000UL), WiFi.RSSI());
   }
 }
@@ -515,14 +526,14 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
     Serial.printf("Remote CMD %s %s=OFF skipped (no servo wired); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("⚠️ **[%s] Dashboard สั่งปิด%s** แต่ไม่ได้กด (ยังไม่ได้ต่อ servo)", nodeId, name);
+    queueDiscord("⚠️ **[%s] Dashboard สั่งปิด%s**\nไม่ได้กด: ยังไม่ได้ต่อ servo", nodeId, name);
     return;
   }
   if (airtomic_servo::isServoEmergencyStopped()) {
     Serial.printf("Remote CMD %s %s=OFF rejected (emergency stop); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("⛔ **[%s] Dashboard สั่งปิด%s** แต่ไม่ได้กด (servo หยุดฉุกเฉินอยู่)", nodeId, name);
+    queueDiscord("⛔ **[%s] Dashboard สั่งปิด%s**\nไม่ได้กด: servo หยุดฉุกเฉินอยู่", nodeId, name);
     return;
   }
 
@@ -530,7 +541,7 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
           state.target, airtomic_servo::TriggerSource::RemoteCmd, nodeId)) {
     outNotified = true;
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("🖐️ **[%s] Dashboard สั่งปิด%s** · servo กดสวิตช์แล้ว", nodeId, name);
+    queueDiscord("🖐️ **[%s] Dashboard สั่งปิด%s**\nservo กดสวิตช์แล้ว", nodeId, name);
   } else {
     Serial.printf("Remote CMD %s %s=OFF deferred (servo busy/cooldown)\n",
                   nodeId, targetName);
@@ -658,7 +669,7 @@ void handlePacket(const ReceivedPacket &packet) {
       slot->engine.notifyAutoOffTriggered(triggeredAc, triggeredLight, nowAiMs);
     }
     if (triggeredAc || triggeredLight) {
-      queueDiscord("🤖 **[%s] AI สั่งปิด%s%s%s อัตโนมัติ** (ไม่มีคนอยู่) · servo กดสวิตช์แล้ว",
+      queueDiscord("🤖 **[%s] AI สั่งปิด%s%s%s อัตโนมัติ**\nไม่มีคนอยู่ · servo กดสวิตช์แล้ว",
                    reading.node_id, triggeredAc ? "แอร์" : "",
                    triggeredAc && triggeredLight ? "และ" : "", triggeredLight ? "ไฟ" : "");
     }
@@ -670,7 +681,7 @@ void handlePacket(const ReceivedPacket &packet) {
                     reading.node_id, dryRunAc ? 1 : 0, dryRunLight ? 1 : 0);
       // Without a press the AI asks again on every packet, so rate-limit this message.
       if (slot != nullptr && cooldownPassed(*slot, kAlertAutoOffSkipped, now) &&
-          queueDiscord("🤖 **[%s] AI ต้องการปิด%s%s%s อัตโนมัติ** แต่ไม่ได้กด (%s)",
+          queueDiscord("🤖 **[%s] AI ต้องการปิด%s%s%s อัตโนมัติ**\nไม่ได้กด: %s",
                        reading.node_id, dryRunAc ? "แอร์" : "",
                        dryRunAc && dryRunLight ? "และ" : "", dryRunLight ? "ไฟ" : "",
                        !isActuatorNode ? "ไม่มี servo สำหรับ node นี้"
@@ -787,14 +798,14 @@ void pollSerialCommands() {
 
 void discordTask(void *) {
   static AlertMsg msg;  // static: keep the 640-byte buffers off the task stack
-  static char out[sizeof(msg.text) + 96];
+  static char out[sizeof(msg.text) + 192];
   for (;;) {
     if (xQueueReceive(alertQueue, &msg, portMAX_DELAY) != pdPASS) continue;
 
     for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
       while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
-      // Footer with the event time. Discord renders <t:...:T> as HH:MM:SS in each
-      // reader's own time zone, so it can be compared with the message's arrival time.
+      // Log-style last line with the event time in Thai time (UTC+7, no DST), so a
+      // message stuck in the queue or retried still shows when it actually happened.
       const uint32_t delayMs = millis() - msg.queuedMs;
       // Firebase normally starts NTP; start it here too so a Discord-only setup gets real times.
       static bool ntpStarted = false;
@@ -806,13 +817,20 @@ void discordTask(void *) {
       if (msg.eventTime == 0 && time(nullptr) >= kMinValidEpoch) {
         msg.eventTime = time(nullptr) - static_cast<time_t>(delayMs / 1000);
       }
-      int n = msg.eventTime
-                  ? snprintf(out, sizeof(out), "%s\n-# 🕒 เกิดเหตุ <t:%ld:T>",
-                             msg.text, static_cast<long>(msg.eventTime))
-                  : snprintf(out, sizeof(out), "%s\n-# 🕒 เวลายังไม่ซิงก์ (บูตมา %lus)",
-                             msg.text, static_cast<unsigned long>(msg.queuedMs / 1000));
+      int n;
+      if (msg.eventTime) {
+        const time_t thai = msg.eventTime + kThaiUtcOffsetSec;
+        struct tm t;
+        gmtime_r(&thai, &t);
+        n = snprintf(out, sizeof(out), "%s\nเมื่อเวลา %02d:%02d:%02d วันที่ %02d/%02d/%04d",
+                     msg.text, t.tm_hour, t.tm_min, t.tm_sec, t.tm_mday, t.tm_mon + 1,
+                     t.tm_year + 1900);
+      } else {
+        n = snprintf(out, sizeof(out), "%s\nเมื่อเวลา: ยังไม่ซิงก์เวลา (บูตมา %lu วินาที)",
+                     msg.text, static_cast<unsigned long>(msg.queuedMs / 1000));
+      }
       if (delayMs >= kReportDelayMs && n > 0 && n < static_cast<int>(sizeof(out))) {
-        snprintf(out + n, sizeof(out) - n, " · ส่งช้า %lu วินาที",
+        snprintf(out + n, sizeof(out) - n, " · ⚠️ ส่งช้า %lu วินาที",
                  static_cast<unsigned long>(delayMs / 1000));
       }
       const int status = sendDiscord(out);

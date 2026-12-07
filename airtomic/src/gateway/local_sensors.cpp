@@ -5,6 +5,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <algorithm>
+
 namespace {
 
 constexpr uint8_t kLdrPin = 34;  // ADC1 works while Wi-Fi is active.
@@ -16,6 +18,11 @@ constexpr uint8_t kEchoPin = 33;  // HC-SR04 ECHO (via 2.2k/3.3k divider to 3.3V
 constexpr uint32_t kEchoTimeoutUs = 20000;
 constexpr uint32_t kDoorPollIntervalMs = 150;
 constexpr uint8_t kDoorInvalidResetCount = 3;
+// One analogRead can be off by hundreds of counts (Wi-Fi TX / servo current dips the
+// rail) and LED room lights ripple at 100 Hz. Sample across ~2 ripple periods and
+// average the middle half so one spike cannot flip the AI's light state.
+constexpr int kLdrSamples = 16;
+constexpr uint32_t kLdrSampleGapUs = 1250;
 constexpr int64_t kPirWarmupUs = 60LL * 1000 * 1000;
 
 int64_t pirReadyAtUs;
@@ -194,10 +201,22 @@ void pollDoorDistance() {
   portEXIT_CRITICAL(&doorMux);
 }
 
+static int readLdrFiltered() {
+  int samples[kLdrSamples];
+  for (int i = 0; i < kLdrSamples; ++i) {
+    samples[i] = analogRead(kLdrPin);
+    delayMicroseconds(kLdrSampleGapUs);
+  }
+  std::sort(samples, samples + kLdrSamples);
+  long sum = 0;
+  for (int i = kLdrSamples / 4; i < kLdrSamples * 3 / 4; ++i) sum += samples[i];
+  return static_cast<int>(sum / (kLdrSamples / 2));
+}
+
 LocalReadings readLocalSensors(bool includeDistance) {
   const float distCm = includeDistance ? takeDoorDistanceCm() : -1.0f;
   // Active-low 3-pin LDR module (dark -> 4095, bright -> lower ADC); invert to brightness 0..4095.
-  const int rawAdc = analogRead(kLdrPin);
+  const int rawAdc = readLdrFiltered();
   const int lightRaw = (rawAdc >= 4095) ? 0 : ((rawAdc <= 0) ? 4095 : (4095 - rawAdc));
   LocalReadings readings{lightRaw, -1, distCm};
   if (esp_timer_get_time() < pirReadyAtUs) {
