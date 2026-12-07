@@ -25,7 +25,8 @@ bool publishToFirebase(const NodeMsg &reading,
                        const char *historyId,
                        int lightRaw,
                        int pir,
-                       const AiTelemetry &ai);
+                       const AiTelemetry &ai,
+                       int64_t rxEpochMs);  // NTP time the reading arrived over ESP-NOW, 0 = clock not synced
 
 // Reads pending "OFF" commands under /cmd/<nodeId>. Returns false on network/auth/parse error.
 bool pollRemoteOffCommands(const char *nodeId, RemoteOffCommand &outCmd);
