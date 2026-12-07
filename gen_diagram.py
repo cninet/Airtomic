@@ -189,7 +189,7 @@ def main():
 
     draw_subbox(
         ax, 4.82, 1.90, 4.96, 1.36,
-        title="On-Device Dual ML Engine (E7 — 496 B Flash, 0 B Heap, Works Offline)",
+        title="On-Device Dual ML Engine (M4, E7 — 496 B Flash, Works Offline)",
         lines=[
             "• Model 1 (420 B): Tiny MLP (7->8->3) -> AWAKE / SLEEPING / ABSENT",
             "• Model 2 (76 B): LogReg (6->1) -> AC ON/OFF (DHT11 EMA/Delta) + Light Hyst.",
@@ -225,7 +225,7 @@ def main():
 
     draw_box(
         ax, 11.10, 1.98, 3.65, 1.65,
-        title="Next.js Web Dashboard (UX — M6)",
+        title="Next.js Web Dashboard (UX — M5)",
         lines=[
             "• Live onValue() Multi-Node (SN01-03)",
             "• Color AI Badges + Wasting Banner",
@@ -249,7 +249,7 @@ def main():
     # ---------------- ARROWS ----------------
     draw_arrow(
         ax, 3.55, 4.85, 4.60, 4.85,
-        label="ESP-NOW\n26B / ACK 13B",
+        label="ESP-NOW (M3)\n26B / ACK 13B",
         color="#047857", style="<|-|>", label_offset=(0, 0.42), label_bg="#ecfdf5"
     )
     draw_arrow(
