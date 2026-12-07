@@ -21,6 +21,22 @@ constexpr uint32_t kPwmPeriodUs = 20000;
 constexpr uint32_t kPwmMaxDuty = (1UL << kPwmResolutionBits) - 1;
 constexpr size_t kServoQueueDepth = 4;
 constexpr uint32_t kAbortPollSliceMs = 50;
+// E1: highest app priority (4). This task drives a mechanical actuator and must cut PWM
+// the moment a press times out (anti-stall) or E-Stop is engaged, even while the AI,
+// Firebase or Discord tasks are busy. It sleeps on its queue almost all the time, so
+// the top priority costs the other tasks nothing.
+constexpr UBaseType_t kServoTaskPriority = 4;
+
+// 360° (continuous rotation) SG90: the pulse sets SPEED, not angle. 1500 us = stop,
+// below/above = spin one way/the other. A press = spin out, pause, spin back for timed periods.
+// ponytail: open-loop timing drifts a little each press; a positional 180° SG90 + false fixes it.
+constexpr bool kContinuousServo = true;
+constexpr uint32_t kStopPulseUs = 1500;
+// Calibration knobs: tune on the real servo until it turns ~90° out and lands back at rest.
+constexpr int32_t kSpinOffsetUs = 300;    // speed: 1500 ± this. Negative = spin the other way.
+// Per servo: [0] = AC (GPIO26), [1] = Light (GPIO25).
+constexpr uint32_t kSpinOutMs[2] = {600, 200};    // time spinning toward the button
+constexpr uint32_t kSpinBackMs[2] = {30, 200};   // time spinning back: lower if it overshoots, raise if short
 
 // Hardware calibration defaults for DOIT ESP32 DevKit V1 Gateway
 // (LDR=GPIO34, PIR=GPIO32, HC-SR04=GPIO27/33, AC Servo=GPIO26, Light Servo=GPIO25).
@@ -31,8 +47,8 @@ constexpr ChannelConfig kDefaultConfigs[2] = {
         /*pin=*/26,
         /*restAngleDeg=*/0,
         /*pressAngleDeg=*/90,
-        /*minPulseUs=*/500,
-        /*maxPulseUs=*/2400,
+        /*minPulseUs=*/1000,  // SG90 datasheet: 1000-2000 us
+        /*maxPulseUs=*/2000,
         /*moveSettleMs=*/450,
         /*holdMs=*/250,
         /*returnSettleMs=*/450,
@@ -44,8 +60,8 @@ constexpr ChannelConfig kDefaultConfigs[2] = {
         /*pin=*/25,
         /*restAngleDeg=*/0,
         /*pressAngleDeg=*/90,
-        /*minPulseUs=*/500,
-        /*maxPulseUs=*/2400,
+        /*minPulseUs=*/1000,  // SG90 datasheet: 1000-2000 us
+        /*maxPulseUs=*/2000,
         /*moveSettleMs=*/450,
         /*holdMs=*/250,
         /*returnSettleMs=*/450,
@@ -133,13 +149,25 @@ void executePushAndReturn(const ServoCommand &cmd) {
                 cfg.restAngleDeg);
 
   const uint32_t startedAtMs = millis();
-  ledcWrite(gpio, angleToDuty(cfg, cfg.pressAngleDeg));
-  const bool pressCompleted =
-      waitWithinBudget(cfg.moveSettleMs + cfg.holdMs, startedAtMs, cfg.maxActiveMs);
+  const auto pulseDuty = [](uint32_t us) { return (us * kPwmMaxDuty) / kPwmPeriodUs; };
+  bool pressCompleted;
+  if (kContinuousServo) {
+    // Spin out, pause with no pulses (= stopped), then spin back the other way.
+    ledcWrite(gpio, pulseDuty(kStopPulseUs + kSpinOffsetUs));
+    pressCompleted = waitWithinBudget(kSpinOutMs[idx], startedAtMs, cfg.maxActiveMs);
+    ledcWrite(gpio, 0);
+    pressCompleted = pressCompleted && waitWithinBudget(cfg.holdMs, startedAtMs, cfg.maxActiveMs);
+  } else {
+    ledcWrite(gpio, angleToDuty(cfg, cfg.pressAngleDeg));
+    pressCompleted =
+        waitWithinBudget(cfg.moveSettleMs + cfg.holdMs, startedAtMs, cfg.maxActiveMs);
+  }
 
   if (pressCompleted) {
-    ledcWrite(gpio, angleToDuty(cfg, cfg.restAngleDeg));
-    waitWithinBudget(cfg.returnSettleMs, startedAtMs, cfg.maxActiveMs);
+    ledcWrite(gpio, kContinuousServo ? pulseDuty(kStopPulseUs - kSpinOffsetUs)
+                                     : angleToDuty(cfg, cfg.restAngleDeg));
+    waitWithinBudget(kContinuousServo ? kSpinBackMs[idx] : cfg.returnSettleMs, startedAtMs,
+                     cfg.maxActiveMs);
   } else {
     Serial.printf("Servo %s aborted (emergency=%d, elapsed=%lu ms)\n",
                   targetToString(cmd.target),
@@ -183,7 +211,7 @@ void beginServoActuators() {
   if (servoQueue == nullptr) {
     servoQueue = xQueueCreate(kServoQueueDepth, sizeof(ServoCommand));
     if (servoQueue == nullptr ||
-        xTaskCreate(servoTask, "Servo", 4096, nullptr, 2, nullptr) != pdPASS) {
+        xTaskCreate(servoTask, "Servo", 4096, nullptr, kServoTaskPriority, nullptr) != pdPASS) {
       Serial.println("Servo task initialization failed");
       if (servoQueue != nullptr) {
         vQueueDelete(servoQueue);

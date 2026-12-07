@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <ctime>
 
 #include "AirtomicRuleAI.h"
 #include "discord_notify.h"
@@ -20,15 +21,35 @@
 namespace {
 constexpr size_t kRecentCount = 16;
 constexpr uint32_t kDuplicateWindowMs = ACK_TIMEOUT_MS * (MAX_RETRIES + 1) + 300;
-constexpr size_t kCloudQueueDepth = 32;
+// Store-and-forward buffer while Wi-Fi/Firebase is down: SN01 sends every NODE_PERIOD_MS (5 s),
+// so 64 slots = 320 s (> 5 min) of readings. Lives on the heap (64 x 84 B PendingUpload = ~5.4 KB).
+constexpr size_t kCloudQueueDepth = 64;
 constexpr size_t kRemoteCmdQueueDepth = 4;
 constexpr size_t kMaxAiNodes = 8;
 // Physical servo on this gateway acts only for this node_id (prevents simulated nodes SN02/SN03 from moving it).
 constexpr char kActuatorNodeId[] = "SN01";
 // Poll /cmd/<kActuatorNodeId> at <= 1.5s cadence (meets TC-N06 <= 2s requirement).
 constexpr uint32_t kCmdPollIntervalMs = 1500;
-// Set true during live demo to use 30s ABSENT confirmation instead of 3 minutes.
+// Keep false for normal use (ABSENT confirmed after 3 minutes).
+// Flip to true ONLY when recording the demo clip / Live Demo: ABSENT is then confirmed in 30 s.
 constexpr bool kUseDemoFastAi = false;
+// ---- FreeRTOS task priorities (E1). Higher number = runs first. ----
+// 4 servoTask    (servo_actuator.cpp) safety-critical actuator, cuts PWM on timeout / E-Stop.
+// 3 aiControlTask real-time control loop: radio packet -> local sensors -> ML -> servo/cloud/alerts.
+//   (pirEventTask in local_sensors.cpp also runs at 3: deferred half of the PIR interrupt.)
+// 2 uploadTask   Firebase store-and-forward + /cmd polling; slow HTTPS, must not delay control.
+// 1 discordTask  best-effort notifications; anything above may preempt it.
+// 1 loopTask     (Arduino loop) Wi-Fi watchdog, LED, E-Stop button/Serial, HC-SR04 polling.
+// All tasks block on queues / vTaskDelay, so lower priorities still get CPU time.
+constexpr UBaseType_t kAiControlTaskPriority = 3;
+constexpr UBaseType_t kUploadTaskPriority = 2;
+constexpr UBaseType_t kDiscordTaskPriority = 1;
+constexpr uint32_t kAiControlStackBytes = 8192;  // AlertMsg (640 B) + vsnprintf + float printf
+// Wake aiControlTask at least this often (no packet) to apply remote-cmd events and summaries.
+constexpr uint32_t kAiIdleWakeMs = 100;
+// ---- Manual Emergency Stop (M7 / TC-E03) ----
+constexpr uint8_t kEStopButtonPin = 0;  // on-board BOOT button, active LOW
+constexpr uint32_t kEStopDebounceMs = 50;
 // ---- Discord notifications ----
 constexpr size_t kAlertQueueDepth = 16;
 constexpr int kDiscordMaxAttempts = 3;
@@ -55,11 +76,31 @@ constexpr uint32_t kWifiBlinkMs = 250;
 constexpr uint32_t kPacketWinkMs = 100;
 constexpr uint32_t kWifiRetryIntervalMs = 20000;
 
-enum AlertKind : uint8_t { kAlertWasting = 0, kAlertDoorOpen = 1, kAlertKindCount };
+enum AlertKind : uint8_t {
+  kAlertWasting = 0,
+  kAlertDoorOpen = 1,
+  kAlertAutoOffSkipped = 2,  // AI wanted to turn off but no servo could press
+  kAlertKindCount
+};
+// AC / light ON<->OFF messages: at most one per device per node per this gap, so a
+// flickering vibration or LDR reading does not spam. A change inside the gap is
+// reported once the gap passes, if it still holds.
+constexpr uint32_t kDeviceMinGapMs = 60UL * 1000;
+// A new AC/light state must hold this long before it is reported, so a flickering
+// LDR or vibration reading that flips back and forth never reaches Discord.
+constexpr uint32_t kDeviceStableMs = 30UL * 1000;
 
 struct AlertMsg {
-  char text[640];  // Thai UTF-8 is 3 bytes per character
+  char text[640];      // Thai UTF-8 is 3 bytes per character
+  time_t eventTime;    // wall clock when queued (0 until NTP has synced)
+  uint32_t queuedMs;   // millis() when queued, to measure send delay
 };
+
+// Anything earlier means NTP has not synced yet and time() is still near 1970.
+constexpr time_t kMinValidEpoch = 1704067200;  // 2024-01-01 UTC
+// Only mention the delay when it is long enough to matter (retries, Wi-Fi down).
+constexpr uint32_t kReportDelayMs = 10UL * 1000;
+constexpr time_t kThaiUtcOffsetSec = 7 * 3600;
 
 struct SummaryStats {
   uint32_t samples = 0;
@@ -119,6 +160,12 @@ struct NodeAiSlot {
   bool hasLastPacket = false;
   uint32_t lastPacketMs = 0;
   SummaryStats stats;
+  // Last AC / light state reported to Discord ([0] = AC, [1] = light).
+  bool deviceKnown = false;
+  bool reportedOn[2] = {};
+  bool deviceAlerted[2] = {};
+  uint32_t lastDeviceAlertMs[2] = {};
+  uint32_t changeSeenMs[2] = {};  // when the unreported state was first seen; 0 = none
 };
 
 QueueHandle_t radioQueue = nullptr;
@@ -132,8 +179,10 @@ bool cloudTaskStarted = false;
 uint32_t bootIdHigh = 0;
 uint32_t bootIdLow = 0;
 uint32_t uploadSequence = 0;
-uint32_t lastPacketLedWinkMs = 0;
-bool hasPacketLedWink = false;
+// Written by aiControlTask, read by loop for the LED; volatile so loop sees fresh values
+// (a torn read only shortens one 100 ms LED wink, so no lock needed).
+volatile uint32_t lastPacketLedWinkMs = 0;
+volatile bool hasPacketLedWink = false;
 
 void updateStatusLed(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
@@ -187,6 +236,9 @@ bool queueDiscord(const char *format, ...) {
   va_start(args, format);
   vsnprintf(msg.text, sizeof(msg.text), format, args);
   va_end(args);
+  const time_t now = time(nullptr);
+  msg.eventTime = now >= kMinValidEpoch ? now : 0;
+  msg.queuedMs = millis();
   if (xQueueSend(alertQueue, &msg, 0) != pdPASS) {
     Serial.println("Discord queue full; message dropped");
     return false;
@@ -203,19 +255,55 @@ void markAlerted(NodeAiSlot &slot, AlertKind kind, uint32_t now) {
   slot.lastAlertMs[kind] = now;
 }
 
+const char *targetThai(airtomic_servo::Target target) {
+  return target == airtomic_servo::Target::Ac ? "แอร์" : "ไฟ";
+}
+
+// Reports AC / light turning ON or OFF, however it happened (by hand, servo, ...).
+// The first decision after boot only sets the baseline.
+void notifyDeviceChanges(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
+  const bool on[2] = {decision.acOn, decision.lightOn};
+  if (!slot.deviceKnown) {
+    slot.deviceKnown = true;
+    slot.reportedOn[0] = on[0];
+    slot.reportedOn[1] = on[1];
+    return;
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (on[i] == slot.reportedOn[i]) {
+      slot.changeSeenMs[i] = 0;  // flipped back before it settled: drop it
+      continue;
+    }
+    if (slot.changeSeenMs[i] == 0) slot.changeSeenMs[i] = now | 1;  // never store 0
+    if (now - slot.changeSeenMs[i] < kDeviceStableMs) continue;
+    if (slot.deviceAlerted[i] && now - slot.lastDeviceAlertMs[i] < kDeviceMinGapMs) continue;
+    const char *name = i == 0 ? "แอร์" : "ไฟ";
+    const char *how = i == 0 ? "ยืนยันจากแรงสั่น" : "ยืนยันจากเซนเซอร์แสง";
+    const bool sent = on[i]
+        ? queueDiscord("🔌 **[%s] %s ON**\n%s", slot.nodeId, name, how)
+        : queueDiscord("✅ **[%s] %s OFF**\n%s", slot.nodeId, name, how);
+    if (sent) {
+      slot.reportedOn[i] = on[i];
+      slot.deviceAlerted[i] = true;
+      slot.lastDeviceAlertMs[i] = now;
+      slot.changeSeenMs[i] = 0;
+    }
+  }
+}
+
 void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
   // shouldAlert fires only once per absence.
   if (decision.shouldAlert && cooldownPassed(slot, kAlertWasting, now) &&
-      queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\n"
-                   "แอร์: %s · ไฟ: %s\nกรุณาตรวจสอบและปิดเพื่อประหยัดพลังงาน",
-                   slot.nodeId, decision.acOn ? "เปิด" : "ปิด",
-                   decision.lightOn ? "เปิด" : "ปิด")) {
+      queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยัง ON**\n"
+                   "แอร์: %s · ไฟ: %s",
+                   slot.nodeId, decision.acOn ? "ON" : "OFF",
+                   decision.lightOn ? "ON" : "OFF")) {
     markAlerted(slot, kAlertWasting, now);
   }
 
   // doorOpenTooLong stays true while the door is open: alert on the rising edge.
   if (decision.doorOpenTooLong && !slot.doorWasOpen && cooldownPassed(slot, kAlertDoorOpen, now) &&
-      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\n(ระยะปกติ %.0f cm)",
+      queueDiscord("🚪 **[%s] ประตูเปิดค้างนานเกินไป**\nระยะปกติ %.0f cm",
                    slot.nodeId, decision.doorBaselineCm)) {
     markAlerted(slot, kAlertDoorOpen, now);
   }
@@ -229,10 +317,10 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
   } else if (occupied != slot.reportedOccupied &&
              (!slot.occupancyAlerted || now - slot.lastOccupancyAlertMs >= kOccupancyMinGapMs)) {
     const bool sent = occupied
-        ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง** (%s)", slot.nodeId,
+        ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง**\nสถานะ: %s", slot.nodeId,
                        decision.state == airtomic_ai::RoomState::SLEEPING ? "กำลังนอน" : "ตื่นอยู่")
         : queueDiscord("⚪ **[%s] ห้องว่างแล้ว**%s", slot.nodeId,
-                       decision.acOn || decision.lightOn ? " (แอร์/ไฟยังเปิดอยู่)" : "");
+                       decision.acOn || decision.lightOn ? "\nแอร์/ไฟยัง ON" : "");
     if (sent) {
       slot.reportedOccupied = occupied;
       slot.occupancyAlerted = true;
@@ -244,24 +332,24 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
 void notifyClimate(NodeAiSlot &slot, const NodeMsg &reading) {
   if (std::isfinite(reading.temp)) {
     if (!slot.tempHigh && reading.temp >= kTempHighC) {
-      if (queueDiscord("🌡️ **[%s] อุณหภูมิสูง %.1f°C** (เกณฑ์ %.0f°C)",
+      if (queueDiscord("🌡️ **[%s] อุณหภูมิสูง %.1f°C**\nเกณฑ์ %.0f°C",
                        slot.nodeId, reading.temp, kTempHighC)) {
         slot.tempHigh = true;
       }
     } else if (slot.tempHigh && reading.temp <= kTempClearC) {
-      if (queueDiscord("✅ [%s] อุณหภูมิกลับมาปกติ %.1f°C", slot.nodeId, reading.temp)) {
+      if (queueDiscord("✅ **[%s] อุณหภูมิกลับมาปกติ**\n%.1f°C", slot.nodeId, reading.temp)) {
         slot.tempHigh = false;
       }
     }
   }
   if (std::isfinite(reading.hum)) {
     if (!slot.humHigh && reading.hum >= kHumHighPct) {
-      if (queueDiscord("💧 **[%s] ความชื้นสูง %.0f%%** (เกณฑ์ %.0f%%)",
+      if (queueDiscord("💧 **[%s] ความชื้นสูง %.0f%%**\nเกณฑ์ %.0f%%",
                        slot.nodeId, reading.hum, kHumHighPct)) {
         slot.humHigh = true;
       }
     } else if (slot.humHigh && reading.hum <= kHumClearPct) {
-      if (queueDiscord("✅ [%s] ความชื้นกลับมาปกติ %.0f%%", slot.nodeId, reading.hum)) {
+      if (queueDiscord("✅ **[%s] ความชื้นกลับมาปกติ**\n%.0f%%", slot.nodeId, reading.hum)) {
         slot.humHigh = false;
       }
     }
@@ -311,7 +399,7 @@ void sendSummaries() {
       char hum[128] = "💧 ความชื้น: ไม่มีข้อมูล";
       if (s.humCount > 0) snprintf(hum, sizeof(hum), "💧 ความชื้นเฉลี่ย %.0f%%", s.humSum / s.humCount);
       sent = queueDiscord("📊 **[%s] สรุป %u นาทีที่ผ่านมา**\n%s\n%s\n"
-                          "👤 มีคนอยู่ %lu นาที\n⚡ ห้องว่างแต่เปิดแอร์/ไฟ %lu นาที\n📨 ข้อมูล %lu ครั้ง",
+                          "👤 มีคนอยู่ %lu นาที\n⚡ ห้องว่างแต่แอร์/ไฟ ON %lu นาที\n📨 ข้อมูล %lu ครั้ง",
                           slot.nodeId, periodMin, temp, hum,
                           static_cast<unsigned long>(s.occupiedMs / 60000UL),
                           static_cast<unsigned long>(s.wastingMs / 60000UL),
@@ -338,7 +426,7 @@ void notifyWifiChanges(uint32_t now) {
     queueDiscord("🟢 **Gateway ออนไลน์แล้ว**\nWi-Fi: %s · สัญญาณ %d dBm",
                  WiFi.SSID().c_str(), WiFi.RSSI());
   } else if (now - disconnectedAt >= kMinOfflineReportMs) {
-    queueDiscord("🔄 **Gateway กลับมาออนไลน์** หลังหลุดไป %lu วินาที\nสัญญาณ %d dBm",
+    queueDiscord("🔄 **Gateway กลับมาออนไลน์**\nหลุดไป %lu วินาที · สัญญาณ %d dBm",
                  static_cast<unsigned long>((now - disconnectedAt) / 1000UL), WiFi.RSSI());
   }
 }
@@ -433,16 +521,19 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
   if (state.pendingClear || !requestedOff) return;
 
   const char *targetName = airtomic_servo::targetToString(state.target);
+  const char *name = targetThai(state.target);
   if (!airtomic_servo::isServoConfigured(state.target)) {
     Serial.printf("Remote CMD %s %s=OFF skipped (no servo wired); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("⚠️ **[%s] Dashboard สั่ง%s OFF**\nไม่ได้กด: ยังไม่ได้ต่อ servo", nodeId, name);
     return;
   }
   if (airtomic_servo::isServoEmergencyStopped()) {
     Serial.printf("Remote CMD %s %s=OFF rejected (emergency stop); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("⛔ **[%s] Dashboard สั่ง%s OFF**\nไม่ได้กด: servo หยุดฉุกเฉินอยู่", nodeId, name);
     return;
   }
 
@@ -450,6 +541,7 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
           state.target, airtomic_servo::TriggerSource::RemoteCmd, nodeId)) {
     outNotified = true;
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
+    queueDiscord("🖐️ **[%s] Dashboard สั่ง%s OFF**\nservo กดสวิตช์แล้ว", nodeId, name);
   } else {
     Serial.printf("Remote CMD %s %s=OFF deferred (servo busy/cooldown)\n",
                   nodeId, targetName);
@@ -528,6 +620,7 @@ void handlePacket(const ReceivedPacket &packet) {
 
     // Notify before any early return below, since some AI events fire only once.
     notifyAiEvents(*slot, decision, now);
+    notifyDeviceChanges(*slot, decision, now);
     notifyClimate(*slot, upload.reading);
     accumulateStats(*slot, upload.reading, decision, now);
   }
@@ -575,12 +668,27 @@ void handlePacket(const ReceivedPacket &packet) {
     if ((triggeredAc || triggeredLight) && slot != nullptr) {
       slot->engine.notifyAutoOffTriggered(triggeredAc, triggeredLight, nowAiMs);
     }
+    if (triggeredAc || triggeredLight) {
+      queueDiscord("🤖 **[%s] AI สั่ง%s%s%s OFF อัตโนมัติ**\nไม่มีคนอยู่ · servo กดสวิตช์แล้ว",
+                   reading.node_id, triggeredAc ? "แอร์" : "",
+                   triggeredAc && triggeredLight ? "และ" : "", triggeredLight ? "ไฟ" : "");
+    }
 
     const bool dryRunAc = decision.shouldTurnOffAc && !triggeredAc;
     const bool dryRunLight = decision.shouldTurnOffLight && !triggeredLight;
     if (dryRunAc || dryRunLight) {
       Serial.printf("AI %s AUTO-OFF (dry-run/deferred): ac=%d light=%d\n",
                     reading.node_id, dryRunAc ? 1 : 0, dryRunLight ? 1 : 0);
+      // Without a press the AI asks again on every packet, so rate-limit this message.
+      if (slot != nullptr && cooldownPassed(*slot, kAlertAutoOffSkipped, now) &&
+          queueDiscord("🤖 **[%s] AI ต้องการสั่ง%s%s%s OFF**\nไม่ได้กด: %s",
+                       reading.node_id, dryRunAc ? "แอร์" : "",
+                       dryRunAc && dryRunLight ? "และ" : "", dryRunLight ? "ไฟ" : "",
+                       !isActuatorNode ? "ไม่มี servo สำหรับ node นี้"
+                       : airtomic_servo::isServoEmergencyStopped() ? "servo หยุดฉุกเฉินอยู่"
+                       : "servo ไม่ว่าง/ยังไม่ได้ต่อ")) {
+        markAlerted(*slot, kAlertAutoOffSkipped, now);
+      }
     }
   }
 }
@@ -629,14 +737,103 @@ void uploadTask(void *) {
   }
 }
 
+// Owns aiSlots: the only task that touches AI engines, notification state and summary
+// stats, so none of that needs a mutex. Other tasks talk to it only through queues.
+void aiControlTask(void *) {
+  uint32_t lastSummaryMs = millis();
+  for (;;) {
+    ReceivedPacket packet;
+    if (xQueueReceive(radioQueue, &packet, pdMS_TO_TICKS(kAiIdleWakeMs)) == pdPASS) {
+      handlePacket(packet);
+    }
+    processPendingRemoteNotifications();
+    const uint32_t now = millis();
+    if (now - lastSummaryMs >= kSummaryIntervalMs) {
+      lastSummaryMs = now;
+      sendSummaries();
+    }
+  }
+}
+
+// Debounced BOOT button: each press toggles the servo E-Stop.
+void pollEStopButton(uint32_t now) {
+  static bool stableLevel = HIGH;
+  static bool lastRaw = HIGH;
+  static uint32_t lastChangeMs = 0;
+  const bool raw = digitalRead(kEStopButtonPin);
+  if (raw != lastRaw) {
+    lastRaw = raw;
+    lastChangeMs = now;
+  }
+  if (raw != stableLevel && now - lastChangeMs >= kEStopDebounceMs) {
+    stableLevel = raw;
+    if (stableLevel == LOW) {
+      airtomic_servo::setServoEmergencyStop(!airtomic_servo::isServoEmergencyStopped());
+    }
+  }
+}
+
+// Serial Monitor commands: "STOP" engages E-Stop, "RESUME" clears it (case-insensitive).
+void pollSerialCommands() {
+  static char line[16];
+  static size_t len = 0;
+  while (Serial.available() > 0) {
+    const char ch = static_cast<char>(Serial.read());
+    if (ch != '\n' && ch != '\r') {
+      if (len < sizeof(line) - 1) line[len++] = ch;
+      continue;
+    }
+    if (len == 0) continue;
+    line[len] = '\0';
+    len = 0;
+    if (strcasecmp(line, "STOP") == 0) {
+      airtomic_servo::setServoEmergencyStop(true);
+    } else if (strcasecmp(line, "RESUME") == 0) {
+      airtomic_servo::setServoEmergencyStop(false);
+    } else {
+      Serial.printf("Unknown command '%s' (use STOP or RESUME)\n", line);
+    }
+  }
+}
+
 void discordTask(void *) {
-  static AlertMsg msg;  // static: keep the 640-byte buffer off the task stack
+  static AlertMsg msg;  // static: keep the 640-byte buffers off the task stack
+  static char out[sizeof(msg.text) + 192];
   for (;;) {
     if (xQueueReceive(alertQueue, &msg, portMAX_DELAY) != pdPASS) continue;
 
     for (int attempt = 1; attempt <= kDiscordMaxAttempts; ++attempt) {
       while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
-      const int status = sendDiscord(msg.text);
+      // Log-style last line with the event time in Thai time (UTC+7, no DST), so a
+      // message stuck in the queue or retried still shows when it actually happened.
+      const uint32_t delayMs = millis() - msg.queuedMs;
+      // Firebase normally starts NTP; start it here too so a Discord-only setup gets real times.
+      static bool ntpStarted = false;
+      if (!ntpStarted && time(nullptr) < kMinValidEpoch) {
+        configTime(0, 0, "pool.ntp.org", "time.google.com");
+        ntpStarted = true;
+      }
+      // Queued before NTP synced: work the event time back from the measured delay.
+      if (msg.eventTime == 0 && time(nullptr) >= kMinValidEpoch) {
+        msg.eventTime = time(nullptr) - static_cast<time_t>(delayMs / 1000);
+      }
+      int n;
+      if (msg.eventTime) {
+        const time_t thai = msg.eventTime + kThaiUtcOffsetSec;
+        struct tm t;
+        gmtime_r(&thai, &t);
+        n = snprintf(out, sizeof(out), "%s\nเมื่อเวลา %02d:%02d:%02d วันที่ %02d/%02d/%04d",
+                     msg.text, t.tm_hour, t.tm_min, t.tm_sec, t.tm_mday, t.tm_mon + 1,
+                     t.tm_year + 1900);
+      } else {
+        n = snprintf(out, sizeof(out), "%s\nเมื่อเวลา: ยังไม่ซิงก์เวลา (บูตมา %lu วินาที)",
+                     msg.text, static_cast<unsigned long>(msg.queuedMs / 1000));
+      }
+      if (delayMs >= kReportDelayMs && n > 0 && n < static_cast<int>(sizeof(out))) {
+        snprintf(out + n, sizeof(out) - n, " · ⚠️ ส่งช้า %lu วินาที",
+                 static_cast<unsigned long>(delayMs / 1000));
+      }
+      const int status = sendDiscord(out);
       if (status >= 200 && status < 300) {
         Serial.println("Discord message sent");
         break;
@@ -684,7 +881,7 @@ void setup() {
   if (discordConfigured()) {
     alertQueue = xQueueCreate(kAlertQueueDepth, sizeof(AlertMsg));
     if (alertQueue == nullptr ||
-        xTaskCreate(discordTask, "Discord", 8192, nullptr, 1, nullptr) != pdPASS) {
+        xTaskCreate(discordTask, "Discord", 8192, nullptr, kDiscordTaskPriority, nullptr) != pdPASS) {
       Serial.println("Discord task creation failed");
       if (alertQueue != nullptr) vQueueDelete(alertQueue);
       alertQueue = nullptr;
@@ -694,13 +891,19 @@ void setup() {
   }
   if (!cloudConfigured()) {
     Serial.println("Set Wi-Fi and Firebase in include/gateway_secrets.h (running AI + Serial only)");
-    return;
-  }
-  if (xTaskCreate(uploadTask, "Firebase", 8192, nullptr, 1, nullptr) == pdPASS) {
+  } else if (xTaskCreate(uploadTask, "Firebase", 8192, nullptr, kUploadTaskPriority, nullptr) == pdPASS) {
     cloudTaskStarted = true;
   } else {
     Serial.println("Firebase task creation failed");
   }
+  // Created last so cloudTaskStarted is final before the first packet is handled.
+  if (xTaskCreate(aiControlTask, "AiControl", kAiControlStackBytes, nullptr,
+                  kAiControlTaskPriority, nullptr) != pdPASS) {
+    Serial.println("AI control task creation failed");
+  }
+  pinMode(kEStopButtonPin, INPUT_PULLUP);
+  Serial.printf("Manual E-Stop: press BOOT (GPIO%u) or type STOP / RESUME. Free heap %u B\n",
+                kEStopButtonPin, static_cast<unsigned>(ESP.getFreeHeap()));
 }
 
 void loop() {
@@ -715,23 +918,13 @@ void loop() {
     lastChannel = channel;
   }
 
-  // Notification state lives in this task only, so no locking is needed.
+  // Light housekeeping only (priority 1). Packets + AI run in aiControlTask.
   const uint32_t now = millis();
   maintainWifi(now);
   updateStatusLed(now);
-  notifyWifiChanges(now);
-  processPendingRemoteNotifications();
-  static uint32_t lastSummaryMs = 0;
-  if (now - lastSummaryMs >= kSummaryIntervalMs) {
-    lastSummaryMs = now;
-    sendSummaries();
-  }
-
-  ReceivedPacket packet;
-  if (radioQueue != nullptr && xQueueReceive(radioQueue, &packet, pdMS_TO_TICKS(20)) == pdPASS) {
-    handlePacket(packet);
-  } else {
-    delay(1);
-  }
+  notifyWifiChanges(now);  // queueDiscord() is a thread-safe queue send
+  pollEStopButton(now);
+  pollSerialCommands();
   pollDoorDistance();
+  vTaskDelay(pdMS_TO_TICKS(10));
 }
