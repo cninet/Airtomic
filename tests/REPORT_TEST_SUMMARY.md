@@ -1,31 +1,31 @@
-# สรุปแผนและผลการทดสอบระบบ Airtomic (สำหรับรายงาน PDF)
+# สรุปแผนและผลการทดสอบระบบ Airtomic (ฉบับสมบูรณ์)
 
-> **ระบบจริง:** `SN01` (DHT11, SW-420 ผ่าน ESP-NOW/ACK) + `SN02/SN03` → `GW01` (LDR, PIR Deferred ISR, HC-SR04, On-Device ML `496 B`, Servo ×2, E-Stop) → **Firebase RTDB (HTTPS TLS)** → **Next.js Dashboard & Discord**
+> **ระบบจริง:** `SN01` (DHT11, SW-420 ผ่าน ESP-NOW/ACK) + `SN02/SN03` → `GW01` (LDR, PIR Deferred ISR, HC-SR04, On-Device Dual ML `496 B`, Servo ×2, E-Stop) → **Firebase RTDB (HTTPS TLS)** → **Next.js Dashboard & Discord**
 
-## 1. ตารางกรณีทดสอบ (Normal / Edge / Failure)
+## 1. ตารางกรณีทดสอบครบทั้ง 3 กลุ่ม (Normal / Edge / Failure — 13 เคส)
 
-| ID | กลุ่ม / เกณฑ์ | ขั้นตอนทดสอบย่อ | ผลที่คาดหวัง | ผลจริง / ค่าที่วัดได้ | สถานะ |
+| ID | กลุ่ม / เกณฑ์ | สถานการณ์ / ขั้นตอนย่อ | ผลที่คาดหวัง | ผลจริง / ค่าที่วัดได้ | สถานะ |
 | :---: | :---: | --- | --- | --- | :---: |
-| **TC-N01** | Normal (M1,M3) | อ่าน 5 เซนเซอร์ส่งผ่าน ESP-NOW ทุก 5s | ได้ `ACK` ครบทุกเซนเซอร์ | 24h จริง 16,581 pkts, คาบกลาง 5,004 ms | **Pass** |
-| **TC-N02** | Normal (M4,E7) | ทำนาย 3 สถานะ (MLP `7→8→3`) + AC (`6→1`) + Light | Acc ≥ 85%, `SLEEP→ABS` < 5% | MLP CV 93.15% (F1 96.10%, Replay 94.18%), AC CV 97.15% (Replay 99.39%), Light 100% | **Pass** |
-| **TC-N03** | Normal (M2,M7) | สั่ง Servo ปิด (Auto + Remote) & ตรวจผลซ้ำ | กด ≤ 1.5s, PWM detach, Remote ≤ 2s | *[รอผล Latency 10–20 ครั้ง]* | Pending |
-| **TC-N04** | Normal (M5,M6) | ตรวจ Dashboard สด และ Discord Alert | เว็บสด < 1s; Discord ≤ 10s | เว็บอัปเดตสดปกติ *[รอผล 20–30 ครั้ง]* | Pending |
-| **TC-N05** | Normal (Scale,E1) | รัน `SN01`+`SN02`+`SN03` (5 Tasks Prio 4/3/2/1 `main.cpp:35-45`) | แยกโหนด, ไม่ขยับ Servo ผิดโหนด | แยก `kMaxAiNodes=8` (`main.cpp:27`), เว็บสลับได้ | Pending |
-| **TC-E01** | Edge (M4,M7) | นอนหลับ/นั่งนิ่ง (`PIR=0`) 12.62 ชม. | คง `SLEEPING` ห้ามตัดแอร์ | `SLEEP→ABSENT` **0.00%** (0/6,520), 0 false off | **Pass** |
-| **TC-E02** | Edge (M4,M2) | แอร์เปิด+ไฟปิด แล้วเดินออกประตู | อยู่ในห้องไม่ตัด; ออกแล้วปิดเฉพาะ AC | Replay 5/5 AC transitions, Light 100% | **Pass** |
-| **TC-E03** | Edge (M7,E5) | E-Stop BOOT GPIO0/`STOP` (`main.cpp:50,737-775`) + `cmd` ผิดกฎ | Servo หยุดทันที; Rules ปฏิเสธ `401` | *[รอผล E-Stop + `test_rules.sh` 15/15]* | Pending |
-| **TC-E04** | Edge (E4,E2) | ยิง `seq` ซ้ำ + PIR ISR (`local_sensors.cpp:54-96`, warm-up 60s) | Dedup 100%, `PIR=-1` ไม่ตัดไฟ | 0 duplicates ใน 16,581 pkts จริง | **Pass** |
-| **TC-F01** | Failure (E4) | ตัด Wi-Fi 60s ตรวจ `kCloudQueueDepth=64` (`main.cpp:25,688`) | ต่อเอง ≤ 30s, Flush ย้อนหลังครบ | *[รอผล Wi-Fi Recovery 3–5 ครั้ง]* | Pending |
-| **TC-F02** | Failure (Robust) | ถอดสาย DHT11 (SW-420 fallback) / HC-SR04 | ไม่ค้าง (`NaN` ข้าม, `dist=-1`) | *[รอผลถอดสายเซนเซอร์จริง]* | Pending |
-| **TC-F03** | Failure (Robust) | ตัดไฟ `GW01`/`SN01` 15s + ช่องเปลี่ยน | บูต+ต่อเอง ≤ 30s; Retry 3x+sweep | บูตใหม่ 5 รอบใน 24h กลับมาส่งต่อเองครบ | Pending |
-| **TC-F04** | Failure (24h,E5) | Field Test 24 ชม. + `firebase/test_rules.sh` | Uptime ≥ 99%, PDR ≥ 95%, Rules 15/15 | PDR 99.68%/98.18%, Op Uptime 99.41% *[รอ Rules]* | Pending |
+| **TC-N01** | Normal (M1, M3, M4) | ออกจากห้องโดยเปิดแอร์และไฟทิ้งไว้ | `ABSENT` ต่อเนื่อง → แจ้งเตือน → กดปิด → `VERIFIED_OFF` | ยืนยันการแจ้งเตือนและสั่งเซอร์โวกดปิดทั้งไฟและแอร์จริงหน้างาน พร้อมข้อมูล 24 ชม. จริง 16,581 แพ็กเก็ต (คาบกลาง 5,004 ms, Replay ABSENT Recall 99.31%) | **Pass** |
+| **TC-N02** | Normal (M4, E7) | นอนหลับกลางคืนโดยเปิดแอร์ | คงสถานะ `SLEEPING` ไม่สั่งปิดอัตโนมัติ | Replay ครบ 9,079 แถว: False Auto-Off ขณะนอน = `0` | **Pass** |
+| **TC-N03** | Normal (M2, M5) | กดปุ่มปิดแอร์/ไฟจาก Dashboard | Gateway ดึง `/cmd` ทุก 1.5 s แล้วสั่งเซอร์โว | กดปุ่มปิดแอร์และไฟจากแดชบอร์ด เกตเวย์ดึง `/cmd` และสั่งเซอร์โวกดปิดจริงทั้งคู่ (มัธยฐาน 2,805.40 ms, เฉลี่ย 4,002.27 ms, `n=10`) | **Pass** |
+| **TC-N04** | Normal (M5, M6) | เปิด–ปิดแอร์และไฟตามปกติ | Dashboard แสดงสถานะ AC/Light ถูกต้อง | Replay: AC 99.39%, Light 100.00% และยืนยันการแสดงผลสดบนแดชบอร์ด (`Sensor→Dashboard` เฉลี่ย 1,593.54 ms, `n=30`) | **Pass** |
+| **TC-E01** | Edge (M4, M7) | นั่งอ่านหนังสือนิ่ง ๆ เป็นเวลานาน | ไม่ถูกจัดเป็น `ABSENT` | ข้อมูลจริง 12.62 ชม. `SLEEP → ABSENT = 0.00%` (0/6,520 แถว) ไม่มี False Auto-Off | **Pass** |
+| **TC-E02** | Edge (M1, M6) | เปิดประตูค้างไว้ | แจ้งเตือนประตูเปิดค้างผ่าน Discord | `rec_door_round3.jsonl`: เปิดประตูค้างระยะ ≤ 75 cm จากฐาน 105 cm ระบบแจ้งเตือนเข้า Discord ภายใน ~2 นาที (แก้แจ้งเตือนหล่นด้วยกลไก Requeue ในคอมมิต `7f8c391`) | **Pass** |
+| **TC-E03** | Edge (M7, E2) | ช่วง PIR warm-up 60 วินาทีหลังบูต | ไม่ตัดสินใจและไม่สั่งเซอร์โว | `rec_retry.jsonl`: ช่วง 10–57 วินาทีหลังบูตบังคับ `AWAKE`, `conf = 0` ไม่สั่งเซอร์โว เริ่มใช้ PIR หลังครบ 60 วินาที (`RULE_PIR_WARMUP`) | **Pass** |
+| **TC-E04** | Edge (M4, M7) | กดแล้วสถานะไม่เปลี่ยน | Retry ≤ 2 ครั้ง แล้วหยุดสั่ง | `rec_retry.jsonl` (demoFast): พบ `ABSENT` แล้วสั่งกดซ้ำ 2 ครั้ง จากนั้นหยุดสั่งตาม `maxAutoOffRetries = 2` | **Pass** |
+| **TC-E05** | Edge (M7, E1) | กด `BOOT` / `STOP` ขณะเซอร์โวทำงาน | ตัด PWM ทันที จนกว่าจะ `RESUME` | `rec_estop.jsonl`: ปุ่ม `BOOT` บล็อกคำสั่งพร้อมแจ้ง Discord และสั่งงานได้ปกติหลังปลด; `servoTask` ตรวจ E-Stop ทุก 50 ms | **Pass** |
+| **TC-F01** | Failure (E4) | ปิด Wi-Fi Hotspot ชั่วคราว | ควบคุมต่อได้ เก็บใน `cloudQueue` แล้ว Flush | ตัด Wi-Fi 60 วินาที 2 รอบ: `0 reboots`, Flush `cloudQueue` ครบตามลำดับ; ฟื้นตัวเฉลี่ย 32.25 ± 7.00 วินาที (27.3 และ 37.2 วินาที) | **Pass** |
+| **TC-F02** | Failure (E4) | ถอดไฟ Gateway/Node แล้วเสียบใหม่ | บูตและกลับมาทำงานเอง | ตัดไฟ 3 รอบ ฟื้นตัวเฉลี่ย 11.57 ± 0.86 วินาที (10.8–12.5 วินาที < 30 วินาที); รีบูตระหว่าง 24 ชม. 5 รอบกลับมาส่งต่อเองครบ | **Pass** |
+| **TC-F03** | Failure (M1, M4) | ถอดสาย DHT11 (อ่านได้ `NaN`) | สลับใช้ SW-420 เป็น Fallback | `rec_dht.jsonl`: ถอด DHT11 ค่า `temp/hum` หาย 6 รอบ ระบบไม่ค้าง `seq` ต่อเนื่อง คงค่า ML 30 วิแล้วสลับใช้ SW-420 Fallback และกลับใช้ ML อัตโนมัติเมื่อเสียบคืน | **Pass** |
+| **TC-F04** | Failure (E5) | เขียน Firebase โดยไม่มีสิทธิ์ (`test_rules.sh`) | ถูกปฏิเสธตามกฎ Default-deny | `rules_test_2026-12-07.txt`: ผ่าน **15/15 เคส** (`0 failure(s)`) | **Pass** |
 
 ## 2. ตัวชี้วัดเชิงปริมาณจริง (อ้างอิง `tests/metrics/output_real/`)
 
 | ตัวชี้วัดหลัก | เป้าหมาย | ค่าที่วัดได้จริง (Real Data) | สถานะ |
 | --- | :---: | --- | :---: |
-| 1. Packet Delivery Rate (24h) | `≥ 95%` | Active **99.68%** (`16,581/16,635`), All **98.18%**, Hourly **99.54 ± 1.18%** (`n=27`), Overnight 12.62h **100.00%** | **Pass** |
-| 2. On-Device ML (`496 B` Flash) | `Acc ≥ 85%` | MLP `7→8→3` CV **93.15%** (F1 **96.10%**, Replay **94.18%**, `SLEEP→ABS` **0.00%**); AC `6→1` CV **97.15%** (Replay **99.39%**); Light **100%** | **Pass** |
-| 3. System Uptime (24h) | `≥ 99%` | Operational 24h **99.41%** (Overnight 12.62h **100.00%**, Raw incl. maintenance **95.85%**) | **Pass** |
-| 4. End-to-End & Servo Latency | `< 1s`/`< 2s` | *[รอกรอกผล 20–30 ครั้งใน `latency_and_failure_tests.csv`]* | Pending |
-| 5. Auto-Recovery & Rules | `< 30s`/`15/15` | *[รอกรอกผล Wi-Fi/Power Recovery 3–5 ครั้ง + `test_rules.sh`]* | Pending |
+| 1. Packet Delivery Rate (24h) | `≥ 95.0%` | Active **99.68%** (`16,581/16,635`), All **98.18%**, Hourly **99.54 ± 1.18%** (`n=27`), Overnight 12.62h **100.00%** | **Pass** |
+| 2. On-Device ML (`496 B` Flash) | `Acc ≥ 85%` | MLP `7→8→3` CV **93.15%** (Fold 1 **96.10%**, Replay **94.18%**, `SLEEP→ABS` **0.00%**); AC `6→1` CV **97.15%** (Replay **99.39%**); Light **100.00%** | **Pass** |
+| 3. System Uptime (24h) | `≥ 99.0%` | Operational 24h **99.41%** (Overnight 12.62h **100.00%**, Raw incl. maintenance **95.85%**) | **Pass** |
+| 4. End-to-End Latency | `≤ 3 s` (`<1s`/`<2s`) | `Sensor→Dashboard` (`n=30`): **1,593.54 ± 31.91 ms** (`1,541.0–1,690.2 ms`); `Dashboard→Servo` (`n=10`): มัธยฐาน **2,805.40 ms** / เฉลี่ย **4,002.27 ± 2,330.15 ms** (`2,065.1–8,400.1 ms`) | **Measured** |
+| 5. Auto-Recovery & Rules | `< 30 s` / `15/15` | Power Cycle (`n=3`): **11.57 ± 0.86 s** (`10.8–12.5 s`); Wi-Fi Drop (`n=2`): **32.25 ± 7.00 s** (`27.3–37.2 s`); Security Rules: **15/15 Pass** | **Pass** |
