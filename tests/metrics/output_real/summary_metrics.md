@@ -26,7 +26,7 @@
 ## 2. On-Device ML Evaluation (Dual Model — 496 Bytes Flash, 0 B Heap)
 
 - **Model 1 — Room Status (`Tiny MLP 7->8->3`, 420 B Flash, PIR + Doorway):** 2-Fold Purged Chronological CV Mean Acc = **93.15%** (Fold 1 = **96.10%**, Macro-F1 = **93.31%**), Mean Macro-F1 = **84.59%**, `SLEEP -> ABSENT` = **0.00%** (0/6,520), C++ End-to-End Replay (`9,079` rows) = **94.18%** (ABSENT Recall **99.31%**, False Auto-Off while sleeping = **0**)
-- **Model 2 — AC State (`Binary Logistic Regression 6->1`, 76 B Flash, DHT11 EMA/Deltas + SW-420 Fallback):** 3-Fold Leave-One-OFF-Episode-Out CV Mean Acc = **97.15%**, Mean Macro-F1 = **96.75%**, C++ Replay = **99.39%** (5/5 AC transitions, 0 false night flips), Light Hysteresis = **100.00%**
+- **Model 2 — AC State (`Binary Logistic Regression 6->1`, 76 B Flash, DHT11 EMA/Deltas + KY-002 Fallback):** 3-Fold Leave-One-OFF-Episode-Out CV Mean Acc = **97.15%**, Mean Macro-F1 = **96.75%**, C++ Replay = **99.39%** (5/5 AC transitions, 0 false night flips), Light Hysteresis = **100.00%**
 
 | Model 1 Pooled CV Class | Precision (%) | Recall (%) | F1-Score (%) | Support (n) |
 | --- | ---: | ---: | ---: | ---: |

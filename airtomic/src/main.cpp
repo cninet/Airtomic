@@ -322,7 +322,7 @@ void setup() {
   digitalWrite(NodeConfig::statusLedPin, HIGH);
 
   dht.begin();
-  Serial.printf("Sensor Node %s (AC) | DHT%u=GPIO%u SW-420=GPIO%u\n",
+  Serial.printf("Sensor Node %s (AC) | DHT%u=GPIO%u KY-002=GPIO%u\n",
                 NodeConfig::nodeId, dhtType, NodeConfig::dhtPin, NodeConfig::vibrationPin);
   pinMode(NodeConfig::vibrationPin, INPUT);
   attachInterrupt(digitalPinToInterrupt(NodeConfig::vibrationPin), markVibration,

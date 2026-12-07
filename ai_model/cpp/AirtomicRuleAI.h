@@ -53,7 +53,7 @@ struct SensorInput {
   uint64_t timestampMs = 0;       // Monotonic ms (e.g. esp_timer_get_time() / 1000ULL)
   float tempC = NAN;              // DHT11/DHT22 °C, NAN if invalid
   float humPct = NAN;             // DHT11/DHT22 %RH, NAN if invalid
-  int8_t vib = -1;                // SW-420/KY-002: 1=vibration, 0=none, -1=invalid (fallback only)
+  int8_t vib = -1;                // KY-002: 1=vibration, 0=none, -1=invalid (fallback only)
   float distCm = -1.0f;           // HC-SR04 distance in cm, <0 if no echo/invalid
   int8_t pir = -1;                // HC-SR501: -1=warmup/invalid, 0=idle, 1=motion
   int16_t lightRaw = -1;          // LDR ADC 0..4095, -1 if unavailable
@@ -72,7 +72,7 @@ struct RuleAIConfig {
   float luxOffThreshold = 35.0f;
 
   // AC detection: Model 2 (DHT11 Logistic Regression) with probability hysteresis +
-  // consecutive-sample debounce; falls back to SW-420 vibration debounce only if DHT11 is NaN.
+  // consecutive-sample debounce; falls back to KY-002 vibration debounce only if DHT11 is NaN.
   bool useMlAcModel = airtomic_ml::kHasTrainedAcModel;
   float acProbaOnThreshold = 0.60f;
   float acProbaOffThreshold = 0.40f;
@@ -216,7 +216,7 @@ class AirtomicRuleEngine {
   bool initialized_ = false;
   uint64_t firstSeenMs_ = 0;
 
-  // Appliance states (Light hysteresis + Model 2 DHT11 AC ML + SW-420 fallback)
+  // Appliance states (Light hysteresis + Model 2 DHT11 AC ML + KY-002 fallback)
   bool acOn_ = false;
   bool lightOn_ = false;
   float lastAcProba_ = 0.0f;

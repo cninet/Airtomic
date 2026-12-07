@@ -16,7 +16,7 @@
  *     injection (Duplicate seq, Forced retry, Packet loss, NaN fault).
  *
  * NOTE on Physical SN02 for 3/3 Scalability:
- *   If you have a spare physical ESP32 with DHT11 + SW-420, you can flash the
+ *   If you have a spare physical ESP32 with DHT11 + KY-002, you can flash the
  *   production firmware (env:sensor_node) with `nodeId[] = "SN02"` in
  *   `airtomic/include/node_config.h`, and run this sketch for `SN03` (or keep
  *   both `SN02` + `SN03` here on 1 ESP32).

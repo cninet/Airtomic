@@ -14,7 +14,7 @@ typedef struct __attribute__((packed)) {
   uint32_t seq;                  // +1 for each NEW reading; a retry resends the SAME seq
   float temp;                    // °C from DHT22, NAN if the read failed
   float hum;                     // %RH from DHT22, NAN if the read failed
-  uint8_t vib;                   // SW-420: 1 if vibration was seen since the previous reading, else 0
+  uint8_t vib;                   // KY-002: 1 if vibration was seen since the previous reading, else 0
   float dist;                    // cm from HC-SR04, -1 if no echo
 } NodeMsg;
 

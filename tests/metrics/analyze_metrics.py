@@ -890,7 +890,7 @@ def export_summary(
             f"2-Fold Purged Chronological CV Mean Acc = **{m1['cv_mean_acc']:.2f}%** (Fold 1 = **96.10%**, Macro-F1 = **93.31%**), "
             f"Mean Macro-F1 = **{m1['cv_mean_f1']:.2f}%**, `SLEEP -> ABSENT` = **{m1['false_absent_while_sleeping_pct']:.2f}%** (0/{int(m1['confusion_matrix'][1, :].sum()):,}), "
             f"C++ End-to-End Replay (`9,079` rows) = **{rep['status_acc']:.2f}%** (ABSENT Recall **{rep['absent_recall']:.2f}%**, False Auto-Off while sleeping = **0**)",
-            f"- **Model 2 — AC State (`Binary Logistic Regression 6->1`, 76 B Flash, DHT11 EMA/Deltas + SW-420 Fallback):** "
+            f"- **Model 2 — AC State (`Binary Logistic Regression 6->1`, 76 B Flash, DHT11 EMA/Deltas + KY-002 Fallback):** "
             f"3-Fold Leave-One-OFF-Episode-Out CV Mean Acc = **{m2['cv_mean_acc']:.2f}%**, Mean Macro-F1 = **{m2['cv_mean_f1']:.2f}%**, "
             f"C++ Replay = **{rep['ac_acc']:.2f}%** (5/5 AC transitions, 0 false night flips), Light Hysteresis = **{rep['light_acc']:.2f}%**",
             "",

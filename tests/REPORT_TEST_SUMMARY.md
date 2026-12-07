@@ -1,6 +1,6 @@
 # สรุปแผนและผลการทดสอบระบบ Airtomic (ฉบับสมบูรณ์)
 
-> **ระบบจริง:** `SN01` (DHT11, SW-420 ผ่าน ESP-NOW/ACK) + `SN02/SN03` → `GW01` (LDR, PIR Deferred ISR, HC-SR04, On-Device Dual ML `496 B`, Servo ×2, E-Stop) → **Firebase RTDB (HTTPS TLS)** → **Next.js Dashboard & Discord**
+> **ระบบจริง:** `SN01` (DHT11, KY-002 ผ่าน ESP-NOW/ACK) + `SN02/SN03` → `GW01` (LDR, PIR Deferred ISR, HC-SR04, On-Device Dual ML `496 B`, Servo ×2, E-Stop) → **Firebase RTDB (HTTPS TLS)** → **Next.js Dashboard & Discord**
 
 ## 1. ตารางกรณีทดสอบครบทั้ง 3 กลุ่ม (Normal / Edge / Failure — 13 เคส)
 
@@ -17,7 +17,7 @@
 | **TC-E05** | Edge (M7, E1) | กด `BOOT` / `STOP` ขณะเซอร์โวทำงาน | ตัด PWM ทันที จนกว่าจะ `RESUME` | `rec_estop.jsonl`: ปุ่ม `BOOT` บล็อกคำสั่งพร้อมแจ้ง Discord และสั่งงานได้ปกติหลังปลด; `servoTask` ตรวจ E-Stop ทุก 50 ms | **Pass** |
 | **TC-F01** | Failure (E4) | ปิด Wi-Fi Hotspot ชั่วคราว | ควบคุมต่อได้ เก็บใน `cloudQueue` แล้ว Flush | ตัด Wi-Fi 60 วินาที 2 รอบ: `0 reboots`, Flush `cloudQueue` ครบตามลำดับ; ฟื้นตัวเฉลี่ย 32.25 ± 7.00 วินาที (27.3 และ 37.2 วินาที) | **Pass** |
 | **TC-F02** | Failure (E4) | ถอดไฟ Gateway/Node แล้วเสียบใหม่ | บูตและกลับมาทำงานเอง | ตัดไฟ 3 รอบ ฟื้นตัวเฉลี่ย 11.57 ± 0.86 วินาที (10.8–12.5 วินาที < 30 วินาที); รีบูตระหว่าง 24 ชม. 5 รอบกลับมาส่งต่อเองครบ | **Pass** |
-| **TC-F03** | Failure (M1, M4) | ถอดสาย DHT11 (อ่านได้ `NaN`) | สลับใช้ SW-420 เป็น Fallback | `rec_dht.jsonl`: ถอด DHT11 ค่า `temp/hum` หาย 6 รอบ ระบบไม่ค้าง `seq` ต่อเนื่อง คงค่า ML 30 วิแล้วสลับใช้ SW-420 Fallback และกลับใช้ ML อัตโนมัติเมื่อเสียบคืน | **Pass** |
+| **TC-F03** | Failure (M1, M4) | ถอดสาย DHT11 (อ่านได้ `NaN`) | สลับใช้ KY-002 เป็น Fallback | `rec_dht.jsonl`: ถอด DHT11 ค่า `temp/hum` หาย 6 รอบ ระบบไม่ค้าง `seq` ต่อเนื่อง คงค่า ML 30 วิแล้วสลับใช้ KY-002 Fallback และกลับใช้ ML อัตโนมัติเมื่อเสียบคืน | **Pass** |
 | **TC-F04** | Failure (E5) | เขียน Firebase โดยไม่มีสิทธิ์ (`test_rules.sh`) | ถูกปฏิเสธตามกฎ Default-deny | `rules_test_2026-12-07.txt`: ผ่าน **15/15 เคส** (`0 failure(s)`) | **Pass** |
 
 ## 2. ตัวชี้วัดเชิงปริมาณจริง (อ้างอิง `tests/metrics/output_real/`)

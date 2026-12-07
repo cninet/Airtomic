@@ -6,12 +6,12 @@
 
 ## สถาปัตยกรรมโมเดล (Dual On-Device ML + Safety Guard)
 
-แยกการทำนาย **สถานะห้อง** กับ **สถานะแอร์** ออกจากกันเป็น 2 โมเดลอิสระ เพื่อให้รองรับครบทุก Combination (`Status × AC × Light`) และแก้ปัญหา `SW-420` ตรวจแรงสั่นแอร์ไม่ติด:
+แยกการทำนาย **สถานะห้อง** กับ **สถานะแอร์** ออกจากกันเป็น 2 โมเดลอิสระ เพื่อให้รองรับครบทุก Combination (`Status × AC × Light`) และแก้ปัญหา `KY-002` ตรวจแรงสั่นแอร์ไม่ติด:
 
 | ส่วนประกอบ | อัลกอริทึม / วิธี | ฟีเจอร์อินพุต (Causal, ตรงกัน 100% ระหว่าง Python & C++) | ขนาดบน ESP32 |
 | :--- | :--- | :--- | :---: |
 | **Model 1 — Room Status**<br>(`AWAKE` / `SLEEPING` / `ABSENT`) | **Tiny MLP Neural Network**<br>(`7 → 8 → 3`, `StandardScaler` + ReLU + Softmax, L2 `alpha=1.0`, balanced weights) | **7 ฟีเจอร์จาก PIR + ประตู (HC-SR04) เท่านั้น:**<br>`pir`, `log_idle_ratio`, `pir_rate_short` (30s), `pir_rate_mid` (2m), `pir_rate_long` (5m), `unconfirmed_exit`, `door_delta_norm` | **420 bytes**<br>(105 floats) |
-| **Model 2 — AC State**<br>(`ON` / `OFF`) | **Binary Logistic Regression**<br>(`6 → 1`, `StandardScaler` + Sigmoid, L2 `C=0.2`, capped weights `≤ 3×` + Hysteresis `0.60 / 0.40` + Debounce `3 ON / 4 OFF`) | **6 ฟีเจอร์จาก DHT11 (ไม่พึ่งระดับความชื้นห้องฐาน):**<br>`temp_ema30s`, `temp_ema_d15s`, `temp_ema_d30s`, `temp_ema_d60s`, `temp_ema_d120s`, `hum_ema_d120s` *(fallback เป็น SW-420 เฉพาะเมื่อ DHT11 หลุด/NaN)* | **76 bytes**<br>(19 floats) |
+| **Model 2 — AC State**<br>(`ON` / `OFF`) | **Binary Logistic Regression**<br>(`6 → 1`, `StandardScaler` + Sigmoid, L2 `C=0.2`, capped weights `≤ 3×` + Hysteresis `0.60 / 0.40` + Debounce `3 ON / 4 OFF`) | **6 ฟีเจอร์จาก DHT11 (ไม่พึ่งระดับความชื้นห้องฐาน):**<br>`temp_ema30s`, `temp_ema_d15s`, `temp_ema_d30s`, `temp_ema_d60s`, `temp_ema_d120s`, `hum_ema_d120s` *(fallback เป็น KY-002 เฉพาะเมื่อ DHT11 หลุด/NaN)* | **76 bytes**<br>(19 floats) |
 | **Light State**<br>(`ON` / `OFF`) | **Calibrated Hysteresis** | `LDR` (`ON >= 1500`, `OFF <= 1000`, รองรับ `lightInverted` สำหรับ KY-018) หรือ `BH1750 lux` | — |
 | **Safety Guard (M7)** | Embedded State Guard (ไม่ใช่ตัวจำแนกสถานะ) | กัน PIR warm-up 60 วิแรก, ต้องมั่นใจ `ABSENT` (`conf >= 0.75`) ต่อเนื่องครบ `alertDelayMs` / `absentConfirmMs` ก่อนแจ้ง Discord / สั่ง Servo, พร้อม Verification + ล็อก target ที่ `VERIFIED_OFF` แล้วไม่ให้กดซ้ำ + Retry cap (สูงสุด 2 ครั้ง) | — |
 

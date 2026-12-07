@@ -172,7 +172,7 @@ def compute_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
             sec_since_door.append(round((ts - last_door_ts) / 1000.0, 1) if last_door_ts is not None else -1.0)
             motion_after_door_list.append(motion_after_door)
 
-            # SW-420 vibration sliding window (size 4)
+            # KY-002 vibration sliding window (size 4)
             vib = int(row["vib"]) if pd.notna(row["vib"]) else 0
             vib_win.append(1 if vib == 1 else 0)
             vib_hits_list.append(sum(vib_win))

@@ -7,7 +7,7 @@
 | บอร์ด | ตำแหน่งติดตั้ง | อุปกรณ์ | GPIO ของ ESP32 |
 | --- | --- | --- | --- |
 | Sensor Node | ที่แอร์ | DHT11 data | 25 |
-| Sensor Node | ที่แอร์ | SW-420 digital out | 27 |
+| Sensor Node | ที่แอร์ | KY-002 digital out | 27 |
 | Sensor Node | ที่แอร์ | LED สถานะ (บนบอร์ด) | 2 |
 | Gateway | ข้างประตู | LDR analog | 34 (ADC1) |
 | Gateway | ข้างประตู | HC-SR501 (PIR) OUT | 32 |
@@ -17,7 +17,7 @@
 | Gateway | ข้างประตู | LED สถานะ (บนบอร์ด) | 2 |
 
 - จ่ายไฟ 5 V ให้ HC-SR04 (บน Gateway) และลดแรงดัน ECHO ก่อนเข้า GPIO33 เช่น ECHO → 2.2 kΩ → GPIO33 → 3.3 kΩ → GND ใช้กราวด์ร่วมกับ ESP32
-- จ่ายไฟ 3.3 V ให้ DHT11 (บน Sensor Node) และใช้ตัวต้านทาน pull-up จาก data ไป 3.3 V ถ้าเป็นเซนเซอร์เปล่า ใช้สัญญาณ SW-420 และ PIR ที่ระดับ 3.3 V กับ GPIO ของ ESP32
+- จ่ายไฟ 3.3 V ให้ DHT11 (บน Sensor Node) และใช้ตัวต้านทาน pull-up จาก data ไป 3.3 V ถ้าเป็นเซนเซอร์เปล่า ใช้สัญญาณ KY-002 และ PIR ที่ระดับ 3.3 V กับ GPIO ของ ESP32
 - ต่อ LDR ในวงจรแบ่งแรงดัน `3V3 → LDR → GPIO34 → 10 kΩ → GND` ค่า ADC จะเพิ่มเมื่อแสงเพิ่ม จ่ายไฟ HC-SR501 และ Servo (5 V แนะนำอะแดปเตอร์ ≥ 2 A) โดยใช้กราวด์ร่วมกับ ESP32
 
 ## ทดสอบ LDR, PIR และ HC-SR04 บน Gateway

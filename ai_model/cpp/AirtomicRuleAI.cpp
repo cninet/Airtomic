@@ -355,7 +355,7 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
     }
   }
 
-  // Fallback AC detection via debounced SW-420 vibration when DHT11 is disconnected/timed-out
+  // Fallback AC detection via debounced KY-002 vibration when DHT11 is disconnected/timed-out
   if (input.vib == 0 || input.vib == 1) {
     if (hasLastVibSample_ && cfg_.sensorGapResetMs > 0 &&
         elapsedMs(nowMs, lastVibSampleMs_) >= cfg_.sensorGapResetMs) {
@@ -394,7 +394,7 @@ void AirtomicRuleEngine::updateAppliances(const SensorInput &input) {
       }
     }
   } else if (dhtFaultTimedOut) {
-    // Both DHT11 (timed out) and SW-420 (invalid) are unavailable: fail-safe OFF so acOn_ cannot
+    // Both DHT11 (timed out) and KY-002 (invalid) are unavailable: fail-safe OFF so acOn_ cannot
     // stay latched true forever and trigger blind AC servo presses.
     acOn_ = false;
   }

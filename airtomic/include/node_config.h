@@ -14,7 +14,7 @@ constexpr char gatewayWifiSsid[] = "";
 // Fallback ESP-NOW channel if SSID scan does not find the gateway's Wi-Fi network.
 constexpr uint8_t wifiChannel = 11;
 
-// Sensor Node (mounted at the AC): DHT11 + SW-420. HC-SR04 is mounted on the Gateway at the door.
+// Sensor Node (mounted at the AC): DHT11 + KY-002. HC-SR04 is mounted on the Gateway at the door.
 constexpr uint8_t dhtPin = 25;
 constexpr uint8_t vibrationPin = 27;
 constexpr uint8_t statusLedPin = 2;

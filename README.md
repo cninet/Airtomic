@@ -10,7 +10,7 @@
 - **Privacy-First (No Camera):** Classifies room state (`AWAKE` / `SLEEPING` / `ABSENT`) purely from environmental & motion sensors — zero optical recording in private bedrooms.
 - **Safety-First & Non-Invasive (5V DC Only):** Dual SG90/MG90S servos physically press existing wall switches and AC remotes without touching 220V mains wiring, protected by a 1.5 s anti-stall PWM cutoff timeout and physical/Serial Manual Emergency Stop (`BOOT` GPIO 0 / `STOP`).
 - **Solves False Shutoff While Sleeping:** On-device Tiny MLP (`7 → 8 → 3`) distinguishes still/sleeping occupants from genuine room exits (`0.00%` `SLEEP → ABSENT` false triggers across 6,520 real overnight samples).
-- **Closed-Loop Verification:** On-device AC Logistic Regression (`6 → 1`, DHT11 thermal/humidity dynamics + SW-420 fallback) and LDR hysteresis verify appliances actually turned off after servo actuation.
+- **Closed-Loop Verification:** On-device AC Logistic Regression (`6 → 1`, DHT11 thermal/humidity dynamics + KY-002 fallback) and LDR hysteresis verify appliances actually turned off after servo actuation.
 
 ---
 
@@ -20,7 +20,7 @@
 ┌────────────────────────────────────┐    ESP-NOW (26 B)     ┌───────────────────────────────────────────────┐
 │   Sensor Node — SN01 (ESP32 #1)    │ ─── ACK / Retry 3x ──▶│          Gateway — GW01 (ESP32 #2)            │
 │  • DHT11 (Temp/Hum, GPIO 4)        │                       │  • LDR (Light ADC1, GPIO 34)                  │
-│  • SW-420 (AC Vibration, GPIO 27)  │                       │  • HC-SR501 PIR (Deferred ISR, GPIO 32)       │
+│  • KY-002 (AC Vibration, GPIO 27)  │                       │  • HC-SR501 PIR (Deferred ISR, GPIO 32)       │
 │  (+ SN02/SN03 Scalability Nodes)   │                       │  • HC-SR04 (Doorway Distance, GPIO 27/33)     │
 └────────────────────────────────────┘                       │  • Dual On-Device ML (496 B Flash, 0 B Heap)  │
                                                              │  • Servo ×2 (AC GPIO 26, Light GPIO 25)       │
@@ -46,7 +46,7 @@
 | --- | --- | :---: | --- |
 | **Sensor Node (`SN01`)** | ESP32 DevKit V1 | ESP-NOW Unicast | Reads AC-side sensors and transmits `NodeMsg` (26 B) every 5 s |
 | **Sensor Node (`SN01`)** | **DHT11** | GPIO 4 | Sensor #1: AC outlet temperature & humidity (drives AC ML model) |
-| **Sensor Node (`SN01`)** | **SW-420** | GPIO 27 (ISR `CHANGE`) | Sensor #2: AC vibration sensor (fallback AC detector if DHT11 disconnects) |
+| **Sensor Node (`SN01`)** | **KY-002** | GPIO 27 (ISR `CHANGE`) | Sensor #2: AC vibration sensor (fallback AC detector if DHT11 disconnects) |
 | **Gateway (`GW01`)** | ESP32 DevKit V1 | Wi-Fi + ESP-NOW | Runs FreeRTOS tasks, On-Device ML, Servo control, Firebase & Discord |
 | **Gateway (`GW01`)** | **LDR Module** | GPIO 34 (ADC1 12-bit) | Sensor #3: Room ambient brightness (`light_raw`) for light state & verification |
 | **Gateway (`GW01`)** | **HC-SR501 (PIR)** | GPIO 32 (ISR `CHANGE`) | Sensor #4: Room occupancy motion via hardware interrupt + deferred task |
@@ -60,7 +60,7 @@
 | Code | Topic | Implementation Highlights | Key Files |
 | :---: | --- | --- | --- |
 | **E1** | **RTOS Multitasking** | 5 FreeRTOS tasks with reasoned priorities (`servoTask` Prio 4 > `aiControlTask` Prio 3 & `pirEventTask` Prio 3 > `uploadTask` Prio 2 > `discordTask`/`loopTask` Prio 1), 5 Queues, Task Notifications & spinlocks | `airtomic/src/gateway/main.cpp`, `servo_actuator.cpp`, `local_sensors.cpp` |
-| **E2** | **Interrupt-Driven I/O** | Top-half `IRAM_ATTR onPirEdgeIsr()` wakes bottom-half `pirEventTask` via `vTaskNotifyGiveFromISR` (0% CPU idle, no busy polling) + `SW-420` `IRAM_ATTR` ISR on Sensor Node | `airtomic/src/gateway/local_sensors.cpp`, `airtomic/src/main.cpp` |
+| **E2** | **Interrupt-Driven I/O** | Top-half `IRAM_ATTR onPirEdgeIsr()` wakes bottom-half `pirEventTask` via `vTaskNotifyGiveFromISR` (0% CPU idle, no busy polling) + `KY-002` `IRAM_ATTR` ISR on Sensor Node | `airtomic/src/gateway/local_sensors.cpp`, `airtomic/src/main.cpp` |
 | **E4** | **Reliable Communication** | Unicast ESP-NOW with `AckMsg` (200 ms timeout), up to 3 retries + 1–13 channel sweep, Gateway duplicate suppression (`kDuplicateWindowMs`), **64-slot (>5 min) Store-and-Forward `cloudQueue`**, and idempotent `If-Match: null_etag` Firebase writes | `airtomic/include/messages.h`, `airtomic/src/main.cpp`, `airtomic/src/gateway/main.cpp`, `firebase_cloud.cpp` |
 | **E5** | **Security** | HTTPS TLS with `GOOGLE_ROOT_CAS` CA pinning (no `setInsecure()`), Firebase Auth ID tokens, strict RBAC RTDB Rules (`operators/<uid>`, append-only `history`, `cmd="OFF"` only), all secrets git-ignored | `airtomic/src/gateway/firebase_cloud.cpp`, `discord_notify.cpp`, `firebase/database.rules.json`, `firebase/test_rules.sh` |
 | **E7** | **On-Device AI** *(switched from E6 OTA)* | Dual ML models trained on 9,079 real room samples running natively on ESP32 (`496 B` Flash, `0 B` heap): **Tiny MLP `7→8→3`** (CV Acc `93.15%`, Fold 1 `96.10%`, `SLEEP→ABSENT 0.00%`, C++ Replay `94.18%`) + **AC LogReg `6→1`** (CV Acc `97.15%`, C++ Replay `99.39%`) | `ai_model/train_and_export.py`, `ai_model/cpp/AirtomicMLModel.h`, `AirtomicRuleAI.cpp`, `ai_model/ml_evaluation_report.md` |

@@ -447,7 +447,7 @@ export default function AirtomicDashboard() {
                 <p className="font-semibold text-slate-800 sm:mt-0.5 text-right sm:text-left shrink-0">{data.dist} cm</p>
               </div>
               <div className="flex items-center justify-between gap-2 sm:block bg-white/75 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl sm:rounded-none border border-slate-200/75 sm:border-0">
-                <p className="text-xs sm:text-sm text-slate-500">แรงสั่นแอร์ (SW-420)</p>
+                <p className="text-xs sm:text-sm text-slate-500">แรงสั่นแอร์ (KY-002)</p>
                 <p className="font-semibold text-slate-800 sm:mt-0.5 text-right sm:text-left shrink-0">{data.vib === 1 ? 'กำลังทำงาน (1)' : 'หยุดนิ่ง (0)'}</p>
               </div>
             </div>

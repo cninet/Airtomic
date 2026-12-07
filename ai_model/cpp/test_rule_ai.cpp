@@ -9,7 +9,7 @@ using namespace airtomic_ai;
 
 namespace {
 
-// Helper with realistic room defaults (AC ON at vent: 15°C, 82%RH, vib=0 since SW-420 doesn't trigger)
+// Helper with realistic room defaults (AC ON at vent: 15°C, 82%RH, vib=0 since KY-002 doesn't trigger)
 SensorInput makeSample(uint64_t tMs, int8_t pir, float distCm, float tempC, float humPct,
                        int16_t lightRaw, int8_t vib = 0, float lux = -1.0f) {
   SensorInput s;
@@ -322,7 +322,7 @@ void testModel2AcTransitionsAndHysteresis() {
 }
 
 // ============================================================================
-// 11. DHT11 Fault (NaN) -> Graceful Fallback to SW-420 Vibration Debounce (TC-F02)
+// 11. DHT11 Fault (NaN) -> Graceful Fallback to KY-002 Vibration Debounce (TC-F02)
 // ============================================================================
 void testDhtFaultFallbackToVibration() {
   AirtomicRuleEngine engine(RuleAIConfig::demoFast());
@@ -797,7 +797,7 @@ void testVerifiedOffLocksTargetAgainstDoublePress() {
 // ============================================================================
 void testDhtPermanentFaultFallsBackAndRecovers() {
   // Part A: AC=ON via ML (15°C, 82%RH, vib=0), then DHT11 dies permanently.
-  // Must hold acOn=true while < dhtNanHoldTimeoutMs (30s in roomDefault), then fall back to SW-420
+  // Must hold acOn=true while < dhtNanHoldTimeoutMs (30s in roomDefault), then fall back to KY-002
   // (vib=0 -> acOn=false) so Auto-Off never triggers blind AC retries.
   {
     AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
@@ -815,7 +815,7 @@ void testDhtPermanentFaultFallsBackAndRecovers() {
       assert(d.acOn);
     }
 
-    // At +30s (>= dhtNanHoldTimeoutMs): exits hold -> falls back to SW-420 (vib=0 -> acOn=false)
+    // At +30s (>= dhtNanHoldTimeoutMs): exits hold -> falls back to KY-002 (vib=0 -> acOn=false)
     RoomDecision dFallback = engine.update(makeSample(t, 1, 105.0f, NAN, NAN, 0, 0));
     t += 5000;
     assert(!dFallback.acOn);
@@ -834,7 +834,7 @@ void testDhtPermanentFaultFallsBackAndRecovers() {
     assert(!dRecOff.acOn);
   }
 
-  // Part B: DHT11 dies permanently while SW-420 IS vibrating (vib=1) -> seamlessly keeps AC ON,
+  // Part B: DHT11 dies permanently while KY-002 IS vibrating (vib=1) -> seamlessly keeps AC ON,
   // then turns OFF once vibration stops past acVibOffGraceMs.
   {
     AirtomicRuleEngine engine(RuleAIConfig::demoFast());
@@ -855,7 +855,7 @@ void testDhtPermanentFaultFallsBackAndRecovers() {
     assert(!dOff.acOn);
   }
 
-  // Part C: DHT11 dies permanently AND SW-420 is invalid (vib=-1) -> fail-safe acOn=false
+  // Part C: DHT11 dies permanently AND KY-002 is invalid (vib=-1) -> fail-safe acOn=false
   {
     AirtomicRuleEngine engine(RuleAIConfig::demoFast());
     uint64_t t = 0;
@@ -918,7 +918,7 @@ void testPacketGapResetsAcAndPirRingBuffers() {
     assert(dAfterGap.state == RoomState::SLEEPING);
   }
 
-  // Part C: SW-420 fallback vib ring resets across long gap (single stray spikes don't combine)
+  // Part C: KY-002 fallback vib ring resets across long gap (single stray spikes don't combine)
   {
     AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
     RoomDecision d1 = engine.update(makeSample(0, 1, 105.0f, NAN, NAN, 0, 1));

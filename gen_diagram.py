@@ -137,7 +137,7 @@ def main():
         lines=[
             "Mounted at AC Vent (5V DC)",
             "• DHT11 (GPIO 4): Temp & Humidity",
-            "• SW-420 (GPIO 27 ISR): AC Fallback",
+            "• KY-002 (GPIO 27 ISR): AC Fallback",
             "• Status LED (GPIO 2): ACK / Fail",
             "• Period: 5 s (NODE_PERIOD_MS)",
             "• Retry 3x (200 ms) + Ch Sweep 1-13",
