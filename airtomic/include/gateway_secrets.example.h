@@ -18,5 +18,8 @@
 #define DISCORD_WEBHOOK_URL ""
 
 // Optional. Password for Wi-Fi firmware updates (OTA, env:gateway_ota). Leave empty to disable OTA.
-// Upload with: set AIRTOMIC_OTA_PASSWORD=<same value>, then pio run -e gateway_ota -t upload
+// Set AIRTOMIC_OTA_PASSWORD before running `pio run -e gateway_ota -t upload`:
+//   PowerShell: $env:AIRTOMIC_OTA_PASSWORD="<same value>"
+//   CMD:        set AIRTOMIC_OTA_PASSWORD=<same value>
+//   Bash:       AIRTOMIC_OTA_PASSWORD=<same value> pio run -e gateway_ota -t upload
 #define OTA_PASSWORD ""
