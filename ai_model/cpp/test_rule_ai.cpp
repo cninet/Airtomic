@@ -496,18 +496,28 @@ void testDemoFastAcWarmupNoDoublePress() {
 }
 
 // ============================================================================
-// 17. Calibrated LDR Hysteresis (1231 stays ON, 0 turns OFF) + Inverted KY-018 + Remote OFF
+// 17. Calibrated LDR Hysteresis (ON >= 1500, OFF <= 1000; 1231 dip stays ON) + Inverted KY-018 + Remote OFF
 // ============================================================================
 void testLdrHysteresisRemoteOffAndHumanReturn() {
-  // Real room LDR dip check (1231 while ON must remain ON; 0 turns OFF)
+  // Exact hysteresis boundaries (1500 ON / 1000 OFF) + real room LDR dip check (1231 stays ON)
   {
     AirtomicRuleEngine engine(RuleAIConfig::roomDefault());
-    RoomDecision d1 = engine.update(makeSample(0, 1, 105.0f, 25.0f, 50.0f, 2050));
-    assert(d1.lightOn);
-    RoomDecision dDip = engine.update(makeSample(5000, 1, 105.0f, 25.0f, 50.0f, 1231));
+    RoomDecision dBelowOn = engine.update(makeSample(0, 1, 105.0f, 25.0f, 50.0f, 1499));
+    assert(!dBelowOn.lightOn);
+    RoomDecision dOnEdge = engine.update(makeSample(5000, 1, 105.0f, 25.0f, 50.0f, 1500));
+    assert(dOnEdge.lightOn);
+    RoomDecision dDip = engine.update(makeSample(10000, 1, 105.0f, 25.0f, 50.0f, 1231));
     assert(dDip.lightOn);
-    RoomDecision dOff = engine.update(makeSample(10000, 1, 105.0f, 25.0f, 50.0f, 0));
-    assert(!dOff.lightOn);
+    RoomDecision dAboveOff = engine.update(makeSample(15000, 1, 105.0f, 25.0f, 50.0f, 1001));
+    assert(dAboveOff.lightOn);
+    RoomDecision dOffEdge = engine.update(makeSample(20000, 1, 105.0f, 25.0f, 50.0f, 1000));
+    assert(!dOffEdge.lightOn);
+    RoomDecision dDeadband = engine.update(makeSample(25000, 1, 105.0f, 25.0f, 50.0f, 1231));
+    assert(!dDeadband.lightOn);
+    RoomDecision dBright = engine.update(makeSample(30000, 1, 105.0f, 25.0f, 50.0f, 2050));
+    assert(dBright.lightOn);
+    RoomDecision dDark = engine.update(makeSample(35000, 1, 105.0f, 25.0f, 50.0f, 0));
+    assert(!dDark.lightOn);
   }
 
   // Active-low KY-018 + Remote OFF suppression + Human toggling light back ON
