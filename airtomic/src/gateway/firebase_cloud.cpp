@@ -145,7 +145,8 @@ bool publishToFirebase(const NodeMsg &reading,
                        const char *historyId,
                        int lightRaw,
                        int pir,
-                       const AiTelemetry &ai) {
+                       const AiTelemetry &ai,
+                       int64_t rxEpochMs) {
   if (!ensureFirebaseReady()) return false;
 
   JsonDocument telemetry;
@@ -165,6 +166,9 @@ bool publishToFirebase(const NodeMsg &reading,
   telemetry["ac"] = ai.acOn ? "ON" : "OFF";
   telemetry["light"] = ai.lightOn ? "ON" : "OFF";
   telemetry["ts"][".sv"] = "timestamp";
+  // Bench evidence (TEST_PLAN latency/recovery): radio-receive time and gateway uptime at upload.
+  if (rxEpochMs > 0) telemetry["rx_ms"] = rxEpochMs;
+  telemetry["up_ms"] = static_cast<uint32_t>(millis());
 
   String body;
   serializeJson(telemetry, body);

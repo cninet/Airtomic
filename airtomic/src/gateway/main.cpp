@@ -10,12 +10,14 @@
 #include <cstdarg>
 #include <cstring>
 #include <ctime>
+#include <sys/time.h>
 
 #include "AirtomicRuleAI.h"
 #include "discord_notify.h"
 #include "firebase_cloud.h"
 #include "local_sensors.h"
 #include "messages.h"
+#include "ota_update.h"
 #include "servo_actuator.h"
 
 namespace {
@@ -124,6 +126,7 @@ struct PendingUpload {
   LocalReadings local;
   AiTelemetry ai;
   char historyId[26];
+  int64_t rxEpochMs;  // wall-clock time the packet was handled, 0 before NTP sync
 };
 
 struct RemoteCmdEvent {
@@ -590,6 +593,11 @@ void handlePacket(const ReceivedPacket &packet) {
 
   PendingUpload upload = {};
   upload.reading = reading;
+  {
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    if (tv.tv_sec > 1700000000) upload.rxEpochMs = static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+  }
   // HC-SR04 is wired to this Gateway beside the door; consume its latched min distance only for the physical room node.
   const bool isActuatorNode =
       (std::strncmp(reading.node_id, kActuatorNodeId, NODE_ID_LEN) == 0);
@@ -712,7 +720,8 @@ void uploadTask(void *) {
                             upload.historyId,
                             upload.local.lightRaw,
                             upload.local.pir,
-                            upload.ai)) {
+                            upload.ai,
+                            upload.rxEpochMs)) {
         Serial.printf("Firebase saved %s #%lu (%s %.2f)\n",
                       upload.reading.node_id,
                       static_cast<unsigned long>(upload.reading.seq),
@@ -926,5 +935,6 @@ void loop() {
   pollEStopButton(now);
   pollSerialCommands();
   pollDoorDistance();
+  otaLoop(now);  // E6: OTA upload + confirm/rollback of a new image
   vTaskDelay(pdMS_TO_TICKS(10));
 }

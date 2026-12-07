@@ -6,7 +6,7 @@
 
 | บอร์ด | ตำแหน่งติดตั้ง | อุปกรณ์ | GPIO ของ ESP32 |
 | --- | --- | --- | --- |
-| Sensor Node | ที่แอร์ | DHT11 data | 4 |
+| Sensor Node | ที่แอร์ | DHT11 data | 25 |
 | Sensor Node | ที่แอร์ | SW-420 digital out | 27 |
 | Sensor Node | ที่แอร์ | LED สถานะ (บนบอร์ด) | 2 |
 | Gateway | ข้างประตู | LDR analog | 34 (ADC1) |

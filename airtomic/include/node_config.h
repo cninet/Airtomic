@@ -12,10 +12,10 @@ constexpr char gatewayMac[] = "6C:C8:40:93:8A:A8";
 // Leave empty to automatically reuse WIFI_SSID from include/gateway_secrets.h when available.
 constexpr char gatewayWifiSsid[] = "";
 // Fallback ESP-NOW channel if SSID scan does not find the gateway's Wi-Fi network.
-constexpr uint8_t wifiChannel = 1;
+constexpr uint8_t wifiChannel = 11;
 
 // Sensor Node (mounted at the AC): DHT11 + SW-420. HC-SR04 is mounted on the Gateway at the door.
-constexpr uint8_t dhtPin = 4;
+constexpr uint8_t dhtPin = 25;
 constexpr uint8_t vibrationPin = 27;
 constexpr uint8_t statusLedPin = 2;
 
