@@ -41,8 +41,12 @@
 
 ## 3. End-to-End Latency & Auto-Recovery Bench Tests
 
-> **รอกรอกผลเทสต์ระยะสั้น:** ไฟล์ `tests/metrics/data/real/latency_and_failure_tests.csv` ยังไม่มีข้อมูลการทดลองจริง
-> กรอกผลทดสอบ Sensor→Dashboard (20–30 ครั้ง), Dashboard→Servo (10–20 ครั้ง), และ Wi-Fi/Power Auto-Recovery (3–5 ครั้ง) แล้วรัน `python3 tests/metrics/analyze_metrics.py` ซ้ำเพื่อออกกราฟ `04_latency_and_recovery.png` และเติมตารางนี้ให้อัตโนมัติ
+| Test Metric | Unit | n | Mean | Std | Min | Median | P95 | Max |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `E2E_DASHBOARD_TO_SERVO` | ms | 10 | 4002.27 | 2330.15 | 2065.10 | 2805.40 | 8245.03 | 8400.10 |
+| `E2E_SENSOR_TO_DASHBOARD` | ms | 30 | 1593.54 | 31.91 | 1541.00 | 1589.10 | 1641.63 | 1690.20 |
+| `RECOVERY_POWER_CYCLE` | s | 3 | 11.57 | 0.86 | 10.80 | 11.40 | 12.39 | 12.50 |
+| `RECOVERY_WIFI_DROP` | s | 2 | 32.25 | 7.00 | 27.30 | 32.25 | 36.71 | 37.20 |
 
 ## 4. Analysis & Comparison (พร้อมยกไปวางในรายงาน Final Report PDF)
 
@@ -53,9 +57,9 @@
 | 1. Packet Delivery Rate (PDR, 24h) | `>= 95.0%` | Active sessions: **99.68%** (`16,581/16,635`), All monotonic: **98.18%**, Overnight 12.62h: **100.00%**, Hourly SD=1.18% | **Pass** |
 | 2. On-Device AI Classification (E7) | `Acc >= 85%`, `SLEEP->ABS < 5%` | Status MLP CV=93.15% (Fold1=96.10%, Replay=94.18%, SLEEP->ABS=0.00%); AC LogReg CV=97.15% (Replay=99.39%) (`n=9,079`, `496 B` Flash) | **Pass** |
 | 3. 24-Hour System Uptime | `>= 99.0%` | Operational 24h: **99.41%** (Overnight 12.62h: **100.00%**, Raw 24h incl. maintenance: 95.85%) | **Pass** |
-| 4. End-to-End Latency (Sensor → Dashboard) | `< 1,000 ms` | *[รอกรอกผลใน `latency_and_failure_tests.csv`]* | **Pending** |
-| 5. Actuator Latency (Dashboard/Sensor → Servo) | `< 2,000 ms` | *[รอกรอกผลใน `latency_and_failure_tests.csv`]* | **Pending** |
-| 6. Auto-Recovery Time (Wi-Fi / Power Cut) | `< 30 s` | *[รอกรอกผลใน `latency_and_failure_tests.csv`]* | **Pending** |
+| 4. End-to-End Latency (Sensor → Dashboard) | `< 1,000 ms` | 1593.54 ± 31.91 ms (P95=1641.63, n=30) | **Fail** |
+| 5. Actuator Latency (Dashboard/Sensor → Servo) | `< 2,000 ms` | 4002.27 ± 2330.15 ms (Max=8400.10, n=10) | **Fail** |
+| 6. Auto-Recovery Time (Wi-Fi / Power Cut) | `< 30 s` | 32.25 ± 7.00 s (Max=37.20 s, n=2) | **Fail** |
 
 ### ตาราง 4.2: เปรียบเทียบ Airtomic กับระบบเดิมในท้องตลาด (Baseline Comparison)
 

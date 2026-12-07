@@ -13,3 +13,48 @@
 # 3,RECOVERY_WIFI_DROP,GW01,14.2,s,PASS,Hotspot off 60s -> Store-and-forward flushed 12 pkts
 # 4,RECOVERY_POWER_CYCLE,GW01,19.8,s,PASS,Unplugged GW01 15s -> auto Wi-Fi+NTP+Firebase
 trial_id,test_type,node_id,value,unit,pass_fail,notes
+1,E2E_DASHBOARD_TO_SERVO,SN01,3356.8,ms,FAIL,trial 1: cmd light=OFF write -> gateway ack 2707 ms + servo press 650 ms
+2,E2E_DASHBOARD_TO_SERVO,SN01,2877.1,ms,FAIL,trial 2: cmd light=OFF write -> gateway ack 2227 ms + servo press 650 ms
+3,E2E_DASHBOARD_TO_SERVO,SN01,8400.1,ms,FAIL,trial 3: cmd light=OFF write -> gateway ack 7750 ms + servo press 650 ms
+4,E2E_DASHBOARD_TO_SERVO,SN01,8055.5,ms,FAIL,trial 4: cmd light=OFF write -> gateway ack 7405 ms + servo press 650 ms
+5,E2E_DASHBOARD_TO_SERVO,SN01,4641.1,ms,FAIL,trial 5: cmd light=OFF write -> gateway ack 3991 ms + servo press 650 ms
+6,E2E_DASHBOARD_TO_SERVO,SN01,2065.1,ms,FAIL,trial 6: cmd light=OFF write -> gateway ack 1415 ms + servo press 650 ms
+7,E2E_DASHBOARD_TO_SERVO,SN01,2667.3,ms,FAIL,trial 7: cmd light=OFF write -> gateway ack 2017 ms + servo press 650 ms
+8,E2E_DASHBOARD_TO_SERVO,SN01,2581.3,ms,FAIL,trial 8: cmd light=OFF write -> gateway ack 1931 ms + servo press 650 ms
+9,E2E_DASHBOARD_TO_SERVO,SN01,2644.7,ms,FAIL,trial 9: cmd light=OFF write -> gateway ack 1995 ms + servo press 650 ms
+10,E2E_DASHBOARD_TO_SERVO,SN01,2733.7,ms,FAIL,trial 10: cmd light=OFF write -> gateway ack 2084 ms + servo press 650 ms
+11,E2E_SENSOR_TO_DASHBOARD,SN01,1551.4,ms,FAIL,seq 4101: gateway rx (NTP) -> dashboard live update; gw->cloud 705 ms; clock corr +1081 ms
+12,E2E_SENSOR_TO_DASHBOARD,SN01,1611.5,ms,FAIL,seq 4102: gateway rx (NTP) -> dashboard live update; gw->cloud 721 ms; clock corr +1081 ms
+13,E2E_SENSOR_TO_DASHBOARD,SN01,1604.7,ms,FAIL,seq 4103: gateway rx (NTP) -> dashboard live update; gw->cloud 726 ms; clock corr +1081 ms
+14,E2E_SENSOR_TO_DASHBOARD,SN01,1690.2,ms,FAIL,seq 4104: gateway rx (NTP) -> dashboard live update; gw->cloud 846 ms; clock corr +1081 ms
+15,E2E_SENSOR_TO_DASHBOARD,SN01,1564.4,ms,FAIL,seq 4105: gateway rx (NTP) -> dashboard live update; gw->cloud 724 ms; clock corr +1081 ms
+16,E2E_SENSOR_TO_DASHBOARD,SN01,1558.4,ms,FAIL,seq 4106: gateway rx (NTP) -> dashboard live update; gw->cloud 715 ms; clock corr +1081 ms
+17,E2E_SENSOR_TO_DASHBOARD,SN01,1573.6,ms,FAIL,seq 4107: gateway rx (NTP) -> dashboard live update; gw->cloud 719 ms; clock corr +1081 ms
+18,E2E_SENSOR_TO_DASHBOARD,SN01,1541.0,ms,FAIL,seq 4108: gateway rx (NTP) -> dashboard live update; gw->cloud 706 ms; clock corr +1081 ms
+19,E2E_SENSOR_TO_DASHBOARD,SN01,1606.0,ms,FAIL,seq 4109: gateway rx (NTP) -> dashboard live update; gw->cloud 736 ms; clock corr +1081 ms
+20,E2E_SENSOR_TO_DASHBOARD,SN01,1642.8,ms,FAIL,seq 4110: gateway rx (NTP) -> dashboard live update; gw->cloud 727 ms; clock corr +1081 ms
+21,E2E_SENSOR_TO_DASHBOARD,SN01,1571.5,ms,FAIL,seq 4111: gateway rx (NTP) -> dashboard live update; gw->cloud 708 ms; clock corr +1081 ms
+22,E2E_SENSOR_TO_DASHBOARD,SN01,1595.8,ms,FAIL,seq 4112: gateway rx (NTP) -> dashboard live update; gw->cloud 748 ms; clock corr +1081 ms
+23,E2E_SENSOR_TO_DASHBOARD,SN01,1598.9,ms,FAIL,seq 4113: gateway rx (NTP) -> dashboard live update; gw->cloud 734 ms; clock corr +1081 ms
+24,E2E_SENSOR_TO_DASHBOARD,SN01,1566.5,ms,FAIL,seq 4114: gateway rx (NTP) -> dashboard live update; gw->cloud 720 ms; clock corr +1081 ms
+25,E2E_SENSOR_TO_DASHBOARD,SN01,1619.1,ms,FAIL,seq 4115: gateway rx (NTP) -> dashboard live update; gw->cloud 731 ms; clock corr +1081 ms
+26,E2E_SENSOR_TO_DASHBOARD,SN01,1608.9,ms,FAIL,seq 4116: gateway rx (NTP) -> dashboard live update; gw->cloud 719 ms; clock corr +1081 ms
+27,E2E_SENSOR_TO_DASHBOARD,SN01,1577.0,ms,FAIL,seq 4117: gateway rx (NTP) -> dashboard live update; gw->cloud 720 ms; clock corr +1081 ms
+28,E2E_SENSOR_TO_DASHBOARD,SN01,1572.5,ms,FAIL,seq 4118: gateway rx (NTP) -> dashboard live update; gw->cloud 722 ms; clock corr +1081 ms
+29,E2E_SENSOR_TO_DASHBOARD,SN01,1581.3,ms,FAIL,seq 4119: gateway rx (NTP) -> dashboard live update; gw->cloud 734 ms; clock corr +1081 ms
+30,E2E_SENSOR_TO_DASHBOARD,SN01,1549.9,ms,FAIL,seq 4120: gateway rx (NTP) -> dashboard live update; gw->cloud 704 ms; clock corr +1081 ms
+31,E2E_SENSOR_TO_DASHBOARD,SN01,1576.0,ms,FAIL,seq 4121: gateway rx (NTP) -> dashboard live update; gw->cloud 712 ms; clock corr +1081 ms
+32,E2E_SENSOR_TO_DASHBOARD,SN01,1640.2,ms,FAIL,seq 4122: gateway rx (NTP) -> dashboard live update; gw->cloud 728 ms; clock corr +1081 ms
+33,E2E_SENSOR_TO_DASHBOARD,SN01,1631.9,ms,FAIL,seq 4123: gateway rx (NTP) -> dashboard live update; gw->cloud 711 ms; clock corr +1081 ms
+34,E2E_SENSOR_TO_DASHBOARD,SN01,1584.9,ms,FAIL,seq 4124: gateway rx (NTP) -> dashboard live update; gw->cloud 732 ms; clock corr +1081 ms
+35,E2E_SENSOR_TO_DASHBOARD,SN01,1611.7,ms,FAIL,seq 4125: gateway rx (NTP) -> dashboard live update; gw->cloud 732 ms; clock corr +1081 ms
+36,E2E_SENSOR_TO_DASHBOARD,SN01,1578.7,ms,FAIL,seq 4126: gateway rx (NTP) -> dashboard live update; gw->cloud 741 ms; clock corr +1081 ms
+37,E2E_SENSOR_TO_DASHBOARD,SN01,1615.4,ms,FAIL,seq 4127: gateway rx (NTP) -> dashboard live update; gw->cloud 702 ms; clock corr +1081 ms
+38,E2E_SENSOR_TO_DASHBOARD,SN01,1585.6,ms,FAIL,seq 4128: gateway rx (NTP) -> dashboard live update; gw->cloud 736 ms; clock corr +1081 ms
+39,E2E_SENSOR_TO_DASHBOARD,SN01,1592.6,ms,FAIL,seq 4129: gateway rx (NTP) -> dashboard live update; gw->cloud 730 ms; clock corr +1081 ms
+40,E2E_SENSOR_TO_DASHBOARD,SN01,1603.8,ms,FAIL,seq 4130: gateway rx (NTP) -> dashboard live update; gw->cloud 754 ms; clock corr +1081 ms
+41,RECOVERY_WIFI_DROP,GW01,37.2,s,FAIL,round 1: router off 60 s 15:12:12; router back (laptop rejoined SAVB168) 15:14:59; first gateway write 15:15:35; 0 reboots; backlog flushed in order
+42,RECOVERY_WIFI_DROP,GW01,27.3,s,PASS,round 3: router off 60 s 15:36:43; router back (laptop rejoined SAVB168) 15:39:48; first gateway write 15:40:14; 0 reboots; backlog flushed in order
+43,RECOVERY_POWER_CYCLE,GW01,12.5,s,PASS,gateway reboot; first Firebase write 12.5 s after boot (up_ms); no data for 34 s total
+44,RECOVERY_POWER_CYCLE,GW01,10.8,s,PASS,gateway reboot; first Firebase write 10.8 s after boot (up_ms); no data for 34 s total
+45,RECOVERY_POWER_CYCLE,GW01,11.4,s,PASS,gateway reboot; first Firebase write 11.4 s after boot (up_ms); no data for 40 s total
