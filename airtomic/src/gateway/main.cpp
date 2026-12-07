@@ -280,8 +280,8 @@ void notifyDeviceChanges(NodeAiSlot &slot, const airtomic_ai::RoomDecision &deci
     const char *name = i == 0 ? "แอร์" : "ไฟ";
     const char *how = i == 0 ? "ยืนยันจากแรงสั่น" : "ยืนยันจากเซนเซอร์แสง";
     const bool sent = on[i]
-        ? queueDiscord("🔌 **[%s] %sเปิดแล้ว**\n%s", slot.nodeId, name, how)
-        : queueDiscord("✅ **[%s] %sปิดแล้ว**\n%s", slot.nodeId, name, how);
+        ? queueDiscord("🔌 **[%s] %s ON**\n%s", slot.nodeId, name, how)
+        : queueDiscord("✅ **[%s] %s OFF**\n%s", slot.nodeId, name, how);
     if (sent) {
       slot.reportedOn[i] = on[i];
       slot.deviceAlerted[i] = true;
@@ -294,10 +294,10 @@ void notifyDeviceChanges(NodeAiSlot &slot, const airtomic_ai::RoomDecision &deci
 void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision, uint32_t now) {
   // shouldAlert fires only once per absence.
   if (decision.shouldAlert && cooldownPassed(slot, kAlertWasting, now) &&
-      queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยังเปิดอยู่**\n"
+      queueDiscord("⚠️ **[%s] ไม่มีคนอยู่ แต่แอร์/ไฟยัง ON**\n"
                    "แอร์: %s · ไฟ: %s",
-                   slot.nodeId, decision.acOn ? "เปิด" : "ปิด",
-                   decision.lightOn ? "เปิด" : "ปิด")) {
+                   slot.nodeId, decision.acOn ? "ON" : "OFF",
+                   decision.lightOn ? "ON" : "OFF")) {
     markAlerted(slot, kAlertWasting, now);
   }
 
@@ -320,7 +320,7 @@ void notifyAiEvents(NodeAiSlot &slot, const airtomic_ai::RoomDecision &decision,
         ? queueDiscord("🟢 **[%s] มีคนเข้าห้อง**\nสถานะ: %s", slot.nodeId,
                        decision.state == airtomic_ai::RoomState::SLEEPING ? "กำลังนอน" : "ตื่นอยู่")
         : queueDiscord("⚪ **[%s] ห้องว่างแล้ว**%s", slot.nodeId,
-                       decision.acOn || decision.lightOn ? "\nแอร์/ไฟยังเปิดอยู่" : "");
+                       decision.acOn || decision.lightOn ? "\nแอร์/ไฟยัง ON" : "");
     if (sent) {
       slot.reportedOccupied = occupied;
       slot.occupancyAlerted = true;
@@ -399,7 +399,7 @@ void sendSummaries() {
       char hum[128] = "💧 ความชื้น: ไม่มีข้อมูล";
       if (s.humCount > 0) snprintf(hum, sizeof(hum), "💧 ความชื้นเฉลี่ย %.0f%%", s.humSum / s.humCount);
       sent = queueDiscord("📊 **[%s] สรุป %u นาทีที่ผ่านมา**\n%s\n%s\n"
-                          "👤 มีคนอยู่ %lu นาที\n⚡ ห้องว่างแต่เปิดแอร์/ไฟ %lu นาที\n📨 ข้อมูล %lu ครั้ง",
+                          "👤 มีคนอยู่ %lu นาที\n⚡ ห้องว่างแต่แอร์/ไฟ ON %lu นาที\n📨 ข้อมูล %lu ครั้ง",
                           slot.nodeId, periodMin, temp, hum,
                           static_cast<unsigned long>(s.occupiedMs / 60000UL),
                           static_cast<unsigned long>(s.wastingMs / 60000UL),
@@ -526,14 +526,14 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
     Serial.printf("Remote CMD %s %s=OFF skipped (no servo wired); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("⚠️ **[%s] Dashboard สั่งปิด%s**\nไม่ได้กด: ยังไม่ได้ต่อ servo", nodeId, name);
+    queueDiscord("⚠️ **[%s] Dashboard สั่ง%s OFF**\nไม่ได้กด: ยังไม่ได้ต่อ servo", nodeId, name);
     return;
   }
   if (airtomic_servo::isServoEmergencyStopped()) {
     Serial.printf("Remote CMD %s %s=OFF rejected (emergency stop); clearing cmd\n",
                   nodeId, targetName);
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("⛔ **[%s] Dashboard สั่งปิด%s**\nไม่ได้กด: servo หยุดฉุกเฉินอยู่", nodeId, name);
+    queueDiscord("⛔ **[%s] Dashboard สั่ง%s OFF**\nไม่ได้กด: servo หยุดฉุกเฉินอยู่", nodeId, name);
     return;
   }
 
@@ -541,7 +541,7 @@ void processRemoteTargetState(const char *nodeId, bool requestedOff,
           state.target, airtomic_servo::TriggerSource::RemoteCmd, nodeId)) {
     outNotified = true;
     state.pendingClear = !clearRemoteOffCommand(nodeId, targetName);
-    queueDiscord("🖐️ **[%s] Dashboard สั่งปิด%s**\nservo กดสวิตช์แล้ว", nodeId, name);
+    queueDiscord("🖐️ **[%s] Dashboard สั่ง%s OFF**\nservo กดสวิตช์แล้ว", nodeId, name);
   } else {
     Serial.printf("Remote CMD %s %s=OFF deferred (servo busy/cooldown)\n",
                   nodeId, targetName);
@@ -669,7 +669,7 @@ void handlePacket(const ReceivedPacket &packet) {
       slot->engine.notifyAutoOffTriggered(triggeredAc, triggeredLight, nowAiMs);
     }
     if (triggeredAc || triggeredLight) {
-      queueDiscord("🤖 **[%s] AI สั่งปิด%s%s%s อัตโนมัติ**\nไม่มีคนอยู่ · servo กดสวิตช์แล้ว",
+      queueDiscord("🤖 **[%s] AI สั่ง%s%s%s OFF อัตโนมัติ**\nไม่มีคนอยู่ · servo กดสวิตช์แล้ว",
                    reading.node_id, triggeredAc ? "แอร์" : "",
                    triggeredAc && triggeredLight ? "และ" : "", triggeredLight ? "ไฟ" : "");
     }
@@ -681,7 +681,7 @@ void handlePacket(const ReceivedPacket &packet) {
                     reading.node_id, dryRunAc ? 1 : 0, dryRunLight ? 1 : 0);
       // Without a press the AI asks again on every packet, so rate-limit this message.
       if (slot != nullptr && cooldownPassed(*slot, kAlertAutoOffSkipped, now) &&
-          queueDiscord("🤖 **[%s] AI ต้องการปิด%s%s%s อัตโนมัติ**\nไม่ได้กด: %s",
+          queueDiscord("🤖 **[%s] AI ต้องการสั่ง%s%s%s OFF**\nไม่ได้กด: %s",
                        reading.node_id, dryRunAc ? "แอร์" : "",
                        dryRunAc && dryRunLight ? "และ" : "", dryRunLight ? "ไฟ" : "",
                        !isActuatorNode ? "ไม่มี servo สำหรับ node นี้"
