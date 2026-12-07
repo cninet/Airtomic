@@ -7,3 +7,6 @@ gateway_secrets.h
 # Exclude large synthetic mock datasets & mock validation plots from Git
 tests/metrics/data/mock/
 tests/metrics/output_mock/
+
+Airtomic_SourceCode.zip
+tempCodeRunnerFile.py
